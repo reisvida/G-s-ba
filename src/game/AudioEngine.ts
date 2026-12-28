@@ -1,4 +1,4 @@
-import { VehicleTypeId } from '../types/game';
+import { RadioStationId, VehicleTypeId } from '../types/game';
 
 export class AudioEngine {
   private ctx: AudioContext | null = null;
@@ -10,12 +10,16 @@ export class AudioEngine {
 
   private rainGain: GainNode | null = null;
   private rainSource: AudioBufferSourceNode | null = null;
+  private staticBuffer: AudioBuffer | null = null;
 
   private musicTimer: number | null = null;
   private musicStep = 0;
 
   public muted = false;
-  public musicEnabled = false;
+  public musicEnabled = true;
+  public radioStation: RadioStationId = 'bossa_samba';
+  private radioSuspended = true;
+  private newsBreakActive = false;
   private initialized = false;
 
   public unlock(): void {
@@ -100,11 +104,19 @@ export class AudioEngine {
 
       this.rainSource = rainSrc;
       this.rainGain = rainGain;
+
+      // Short white-noise buffer for FM tuning static & percussion
+      const sLen = Math.floor(ctx.sampleRate * 0.12);
+      const sBuf = ctx.createBuffer(1, sLen, ctx.sampleRate);
+      const sData = sBuf.getChannelData(0);
+      for (let i = 0; i < sLen; i++) {
+        sData[i] = (Math.random() * 2 - 1) * (1 - i / sLen);
+      }
+      this.staticBuffer = sBuf;
+
       this.initialized = true;
 
-      if (this.musicEnabled) {
-        this.startMusicLoop();
-      }
+      this.syncRadioPlayback();
     } catch {
       // Ignore audio errors in restricted headless contexts
     }
@@ -115,17 +127,159 @@ export class AudioEngine {
     if (this.masterGain && this.ctx) {
       this.masterGain.gain.setTargetAtTime(mute ? 0 : 0.45, this.ctx.currentTime, 0.05);
     }
+    if (mute) {
+      this.stopSpeech();
+    }
   }
 
   public setMusicEnabled(enabled: boolean): void {
     this.musicEnabled = enabled;
     if (enabled) {
       this.unlock();
-      this.startMusicLoop();
-    } else if (this.musicTimer !== null) {
+    } else {
+      this.stopSpeech();
+    }
+    this.syncRadioPlayback();
+  }
+
+  public setRadioStation(stationId: RadioStationId): void {
+    this.radioStation = stationId;
+    this.musicEnabled = stationId !== 'off';
+    this.musicStep = 0;
+    this.stopSpeech();
+    if (this.musicEnabled) {
+      this.unlock();
+    }
+    this.syncRadioPlayback();
+  }
+
+  public setRadioSuspended(suspended: boolean): void {
+    if (this.radioSuspended === suspended) return;
+    this.radioSuspended = suspended;
+    if (suspended) {
+      this.stopSpeech();
+    } else if (this.musicEnabled && this.radioStation !== 'off') {
+      this.unlock();
+    }
+    this.syncRadioPlayback();
+  }
+
+  public setNewsBreakActive(active: boolean): void {
+    this.newsBreakActive = active;
+  }
+
+  private stopSpeech(): void {
+    try {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    } catch {
+      // Ignore speechSynthesis restrictions
+    }
+  }
+
+  public playRadioTuneClick(): void {
+    this.unlock();
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+
+    // Crisp tuner dial click
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(1450, now);
+    osc.frequency.exponentialRampToValueAtTime(320, now + 0.035);
+    gain.gain.setValueAtTime(0.16, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.04);
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.045);
+
+    // Brief FM static burst
+    if (this.staticBuffer) {
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.staticBuffer;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = 2100;
+      bp.Q.value = 1.4;
+      const sGain = this.ctx.createGain();
+      sGain.gain.setValueAtTime(0.09, now);
+      sGain.gain.exponentialRampToValueAtTime(0.001, now + 0.085);
+      src.connect(bp);
+      bp.connect(sGain);
+      sGain.connect(this.masterGain);
+      src.start(now);
+    }
+  }
+
+  public playNewsBulletin(headline: string): void {
+    this.unlock();
+    if (this.muted || this.radioSuspended || !this.musicEnabled || this.radioStation === 'off') {
+      return;
+    }
+
+    // Classic Brazilian journalism news vinheta sting
+    if (this.ctx && this.masterGain) {
+      const now = this.ctx.currentTime;
+      const sting = [587.33, 783.99, 880.0, 1174.66];
+      sting.forEach((freq, idx) => {
+        const t = now + idx * 0.075;
+        const osc = this.ctx!.createOscillator();
+        const g = this.ctx!.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(freq, t);
+        g.gain.setValueAtTime(0.13, t);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
+        osc.connect(g);
+        g.connect(this.masterGain!);
+        osc.start(t);
+        osc.stop(t + 0.23);
+      });
+    }
+
+    // Optional Portuguese broadcast anchor voice via Web Speech API
+    try {
+      if (
+        typeof window !== 'undefined' &&
+        'speechSynthesis' in window &&
+        typeof SpeechSynthesisUtterance !== 'undefined'
+      ) {
+        const voices = window.speechSynthesis.getVoices();
+        if (voices.length > 0) {
+          window.speechSynthesis.cancel();
+          const utter = new SpeechSynthesisUtterance(headline);
+          const ptVoice =
+            voices.find((v) => v.lang.toLowerCase().startsWith('pt-br')) ||
+            voices.find((v) => v.lang.toLowerCase().startsWith('pt'));
+          if (ptVoice) utter.voice = ptVoice;
+          utter.lang = 'pt-BR';
+          utter.rate = 1.08;
+          utter.pitch = 1.0;
+          utter.volume = 0.72;
+          window.speechSynthesis.speak(utter);
+        }
+      }
+    } catch {
+      // Ignore speechSynthesis errors in headless/sandboxed browsers
+    }
+  }
+
+  private syncRadioPlayback(): void {
+    if (this.musicTimer !== null) {
       window.clearInterval(this.musicTimer);
       this.musicTimer = null;
     }
+    if (
+      !this.initialized ||
+      !this.musicEnabled ||
+      this.radioStation === 'off' ||
+      this.radioSuspended
+    ) {
+      return;
+    }
+    this.startMusicLoop();
   }
 
   public updateEngine(inVehicle: boolean, vehicleType: VehicleTypeId, speedRatio: number, isRaining: boolean): void {
@@ -148,7 +302,13 @@ export class AudioEngine {
         maxFreq = 168;
         wave = 'sawtooth';
         vol = 0.08 + clamped * 0.07;
-      } else if (vehicleType === 'fiorino' || vehicleType === 'kombi') {
+      } else if (
+        vehicleType === 'fiorino' ||
+        vehicleType === 'kombi' ||
+        vehicleType === 'picape_util' ||
+        vehicleType === 'pickup_riacho' ||
+        vehicleType === 'van_cafune'
+      ) {
         baseFreq = 42;
         maxFreq = 118;
         wave = 'triangle';
@@ -208,6 +368,43 @@ export class AudioEngine {
         osc.type = 'triangle';
         osc.frequency.setValueAtTime(freq, t);
         gain.gain.setValueAtTime(0.22, t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.12);
+        osc.connect(gain);
+        gain.connect(this.masterGain!);
+        osc.start(t);
+        osc.stop(t + 0.125);
+      });
+    }
+  }
+
+  public playHornSpatial(isMoto: boolean, distanceMeters: number): void {
+    this.unlock();
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    if (distanceMeters > 52) return;
+    const atten = Math.max(0.06, Math.min(0.85, 1 / (1 + distanceMeters * 0.085)));
+    const now = this.ctx.currentTime;
+
+    if (isMoto) {
+      [0, 0.14].forEach((offset) => {
+        const osc = this.ctx!.createOscillator();
+        const gain = this.ctx!.createGain();
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(440, now + offset);
+        gain.gain.setValueAtTime(0.14 * atten, now + offset);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.11);
+        osc.connect(gain);
+        gain.connect(this.masterGain!);
+        osc.start(now + offset);
+        osc.stop(now + offset + 0.12);
+      });
+    } else {
+      [523.25, 659.25, 783.99, 659.25].forEach((freq, idx) => {
+        const t = now + idx * 0.13;
+        const osc = this.ctx!.createOscillator();
+        const gain = this.ctx!.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(freq, t);
+        gain.gain.setValueAtTime(0.18 * atten, t);
         gain.gain.exponentialRampToValueAtTime(0.001, t + 0.12);
         osc.connect(gain);
         gain.connect(this.masterGain!);
@@ -346,56 +543,246 @@ export class AudioEngine {
     });
   }
 
+  public playStep(intensity = 0.5): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    this.playPercussionHit('kick', 0.05 * intensity);
+  }
+
+  private playPercussionHit(kind: 'kick' | 'shaker' | 'rim', vol: number): void {
+    if (!this.ctx || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+    if (kind === 'kick') {
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(118, now);
+      osc.frequency.exponentialRampToValueAtTime(42, now + 0.14);
+      g.gain.setValueAtTime(vol, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+      osc.connect(g);
+      g.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + 0.16);
+    } else if (kind === 'rim') {
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(640, now);
+      osc.frequency.exponentialRampToValueAtTime(290, now + 0.05);
+      g.gain.setValueAtTime(vol, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
+      osc.connect(g);
+      g.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + 0.065);
+    } else if (this.staticBuffer) {
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.staticBuffer;
+      const hp = this.ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.value = 5200;
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(vol, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
+      src.connect(hp);
+      hp.connect(g);
+      g.connect(this.masterGain);
+      src.start(now);
+    }
+  }
+
   private startMusicLoop(): void {
     if (this.musicTimer !== null) return;
-    // Gentle Brazilian bossa-nova inspired chord & bass groove
-    const bassNotes = [130.81, 130.81, 146.83, 196.0, 164.81, 164.81, 146.83, 196.0];
-    const chordNotes = [
-      [261.63, 329.63, 392.0, 493.88],
-      [293.66, 349.23, 440.0, 523.25],
-      [329.63, 392.0, 493.88, 587.33],
-      [293.66, 392.0, 493.88, 587.33],
-    ];
+
+    const station = this.radioStation;
+    const stepMs =
+      station === 'funk_urbano'
+        ? 195
+        : station === 'rock_estrada'
+          ? 210
+          : station === 'sertanejo_raiz'
+            ? 245
+            : station === 'noticias_gas'
+              ? 340
+              : 295;
 
     this.musicTimer = window.setInterval(() => {
-      if (!this.ctx || !this.masterGain || this.muted || !this.musicEnabled) return;
+      if (
+        !this.ctx ||
+        !this.masterGain ||
+        this.muted ||
+        !this.musicEnabled ||
+        this.radioSuspended ||
+        this.radioStation === 'off'
+      ) {
+        return;
+      }
+
       const now = this.ctx.currentTime;
       const step = this.musicStep % 8;
+      const bar = Math.floor(this.musicStep / 8);
 
-      // Warm acoustic bass pluck
-      const bass = this.ctx.createOscillator();
-      const bassGain = this.ctx.createGain();
-      bass.type = 'triangle';
-      bass.frequency.setValueAtTime(bassNotes[step], now);
-      bassGain.gain.setValueAtTime(0.07, now);
-      bassGain.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
-      bass.connect(bassGain);
-      bassGain.connect(this.masterGain);
-      bass.start(now);
-      bass.stop(now + 0.3);
-
-      // Syncopated bossa chord on beats 0, 3, 6
-      if (step === 0 || step === 3 || step === 6) {
-        const chord = chordNotes[Math.floor(this.musicStep / 8) % chordNotes.length];
-        chord.forEach((freq) => {
-          const osc = this.ctx!.createOscillator();
-          const g = this.ctx!.createGain();
+      // News station or active Plantão do Gás bulletin bed
+      if (this.radioStation === 'noticias_gas' || this.newsBreakActive) {
+        if (step % 2 === 0) {
+          const tickerNotes = [440, 523.25, 659.25, 587.33];
+          const osc = this.ctx.createOscillator();
+          const g = this.ctx.createGain();
           osc.type = 'sine';
-          osc.frequency.setValueAtTime(freq, now);
-          g.gain.setValueAtTime(0.024, now);
-          g.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+          osc.frequency.setValueAtTime(tickerNotes[(step / 2 + bar) % tickerNotes.length], now);
+          g.gain.setValueAtTime(0.022, now);
+          g.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
           osc.connect(g);
-          g.connect(this.masterGain!);
+          g.connect(this.masterGain);
           osc.start(now);
-          osc.stop(now + 0.25);
+          osc.stop(now + 0.15);
+        }
+        this.musicStep++;
+        return;
+      }
+
+      if (this.radioStation === 'bossa_samba') {
+        const bassNotes = [130.81, 130.81, 146.83, 196.0, 164.81, 164.81, 146.83, 196.0];
+        const chords = [
+          [261.63, 329.63, 392.0, 493.88],
+          [293.66, 349.23, 440.0, 523.25],
+          [329.63, 392.0, 493.88, 587.33],
+          [293.66, 392.0, 493.88, 587.33],
+        ];
+        const bass = this.ctx.createOscillator();
+        const bassGain = this.ctx.createGain();
+        bass.type = 'triangle';
+        bass.frequency.setValueAtTime(bassNotes[step], now);
+        bassGain.gain.setValueAtTime(0.068, now);
+        bassGain.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
+        bass.connect(bassGain);
+        bassGain.connect(this.masterGain);
+        bass.start(now);
+        bass.stop(now + 0.28);
+
+        if (step % 2 === 1) this.playPercussionHit('shaker', 0.022);
+
+        if (step === 0 || step === 3 || step === 6) {
+          const chord = chords[bar % chords.length];
+          chord.forEach((freq) => {
+            const osc = this.ctx!.createOscillator();
+            const g = this.ctx!.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(freq, now);
+            g.gain.setValueAtTime(0.024, now);
+            g.gain.exponentialRampToValueAtTime(0.001, now + 0.23);
+            osc.connect(g);
+            g.connect(this.masterGain!);
+            osc.start(now);
+            osc.stop(now + 0.24);
+          });
+        }
+      } else if (this.radioStation === 'sertanejo_raiz') {
+        // Viola caipira dual-course parallel thirds + country bass
+        const roots = [98.0, 146.83, 164.81, 130.81]; // G2, D3, E3, C3
+        const root = roots[bar % roots.length];
+        const bassFreq = step % 4 === 0 ? root : root * 1.5;
+
+        const bass = this.ctx.createOscillator();
+        const bGain = this.ctx.createGain();
+        bass.type = 'triangle';
+        bass.frequency.setValueAtTime(bassFreq, now);
+        bGain.gain.setValueAtTime(0.075, now);
+        bGain.gain.exponentialRampToValueAtTime(0.001, now + 0.21);
+        bass.connect(bGain);
+        bGain.connect(this.masterGain);
+        bass.start(now);
+        bass.stop(now + 0.22);
+
+        // Dual viola strings in thirds
+        const violaScale = [392.0, 440.0, 493.88, 523.25, 587.33, 659.25];
+        const idx = (step + (bar % 2) * 2) % violaScale.length;
+        [violaScale[idx], violaScale[(idx + 2) % violaScale.length]].forEach((f) => {
+          const vOsc = this.ctx!.createOscillator();
+          const vGain = this.ctx!.createGain();
+          vOsc.type = 'triangle';
+          vOsc.frequency.setValueAtTime(f, now);
+          vGain.gain.setValueAtTime(0.032, now);
+          vGain.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
+          vOsc.connect(vGain);
+          vGain.connect(this.masterGain!);
+          vOsc.start(now);
+          vOsc.stop(now + 0.2);
         });
+      } else if (this.radioStation === 'funk_urbano') {
+        // Brazilian Tamborzão rhythm: kick on 0, 3, 4; rim/tom on 2, 6, 7
+        if (step === 0 || step === 3 || step === 4) {
+          this.playPercussionHit('kick', 0.13);
+        }
+        if (step === 2 || step === 6 || step === 7) {
+          this.playPercussionHit('rim', 0.075);
+        }
+        if (step === 0 || step === 6) {
+          const stabNotes = [220, 261.63, 293.66, 246.94];
+          const f = stabNotes[bar % stabNotes.length];
+          const osc = this.ctx.createOscillator();
+          const g = this.ctx.createGain();
+          osc.type = 'sawtooth';
+          osc.frequency.setValueAtTime(f, now);
+          const lp = this.ctx.createBiquadFilter();
+          lp.type = 'lowpass';
+          lp.frequency.value = 920;
+          g.gain.setValueAtTime(0.045, now);
+          g.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+          osc.connect(lp);
+          lp.connect(g);
+          g.connect(this.masterGain);
+          osc.start(now);
+          osc.stop(now + 0.17);
+        }
+      } else if (this.radioStation === 'rock_estrada') {
+        // Driving highway rock power chords & eighth-note bass
+        const riffRoots = [82.41, 98.0, 110.0, 123.47]; // E2, G2, A2, B2
+        const root = riffRoots[bar % riffRoots.length];
+        const bass = this.ctx.createOscillator();
+        const bGain = this.ctx.createGain();
+        bass.type = 'sawtooth';
+        bass.frequency.setValueAtTime(root, now);
+        const lp = this.ctx.createBiquadFilter();
+        lp.type = 'lowpass';
+        lp.frequency.value = 460;
+        bGain.gain.setValueAtTime(0.068, now);
+        bGain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+        bass.connect(lp);
+        lp.connect(bGain);
+        bGain.connect(this.masterGain);
+        bass.start(now);
+        bass.stop(now + 0.19);
+
+        if (step === 0 || step === 4) this.playPercussionHit('kick', 0.1);
+        if (step === 2 || step === 6) this.playPercussionHit('shaker', 0.045);
+
+        if (step === 0 || step === 3 || step === 6) {
+          [root * 2, root * 3].forEach((f) => {
+            const gtr = this.ctx!.createOscillator();
+            const g = this.ctx!.createGain();
+            gtr.type = 'sawtooth';
+            gtr.frequency.setValueAtTime(f, now);
+            const gLp = this.ctx!.createBiquadFilter();
+            gLp.type = 'lowpass';
+            gLp.frequency.value = 1150;
+            g.gain.setValueAtTime(0.028, now);
+            g.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+            gtr.connect(gLp);
+            gLp.connect(g);
+            g.connect(this.masterGain!);
+            gtr.start(now);
+            gtr.stop(now + 0.19);
+          });
+        }
       }
 
       this.musicStep++;
-    }, 310);
+    }, stepMs);
   }
 
   public dispose(): void {
+    this.stopSpeech();
     if (this.musicTimer !== null) {
       window.clearInterval(this.musicTimer);
       this.musicTimer = null;

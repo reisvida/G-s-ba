@@ -1,0 +1,61 @@
+{
+  "rules": {
+    "rooms": {
+      "$roomCode": {
+        ".read": "auth != null",
+        ".write": "auth != null && (!data.exists() || data.child('hostId').val() == auth.uid || !data.child('players').child(data.child('hostId').val()).child('connected').val())",
+        "code": {
+          ".validate": "newData.isString() && newData.val() == $roomCode && newData.val().length == 6"
+        },
+        "hostId": {
+          ".validate": "newData.isString() && newData.val().length > 0"
+        },
+        "settings": {
+          "mode": {
+            ".validate": "newData.val() == 'cooperativo' || newData.val() == 'competitivo'"
+          },
+          "maxPlayers": {
+            ".validate": "newData.isNumber() && newData.val() >= 2 && newData.val() <= 8"
+          }
+        },
+        "players": {
+          "$uid": {
+            ".write": "auth != null && (auth.uid == $uid || root.child('rooms').child($roomCode).child('hostId').val() == auth.uid)",
+            "name": {
+              ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 18"
+            },
+            "x": {
+              ".validate": "newData.isNumber() && newData.val() >= -520 && newData.val() <= 520"
+            },
+            "y": {
+              ".validate": "newData.isNumber() && newData.val() >= -10 && newData.val() <= 80"
+            },
+            "z": {
+              ".validate": "newData.isNumber() && newData.val() >= -520 && newData.val() <= 520"
+            },
+            "speedKmh": {
+              ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 170"
+            },
+            "earnings": {
+              ".validate": "newData.isNumber() && newData.val() >= 0 && (!data.exists() || newData.val() - data.val() <= 2600)"
+            },
+            "deliveries": {
+              ".validate": "newData.isNumber() && newData.val() >= 0 && (!data.exists() || newData.val() - data.val() <= 1)"
+            }
+          }
+        },
+        "orders": {
+          "$orderId": {
+            ".write": "auth != null",
+            "status": {
+              ".validate": "newData.val() == 'available' || newData.val() == 'accepted' || newData.val() == 'collected' || newData.val() == 'delivered' || newData.val() == 'expired'"
+            }
+          }
+        },
+        "chat": {
+          ".write": "auth != null"
+        }
+      }
+    }
+  }
+}

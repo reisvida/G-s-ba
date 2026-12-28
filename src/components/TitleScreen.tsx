@@ -1,16 +1,23 @@
 import React from 'react';
-import { Play, RotateCcw } from 'lucide-react';
+import { Play, RotateCcw, Users } from 'lucide-react';
+import { PWAInstallButton } from './PWAInstallModal';
 
 interface TitleScreenProps {
   hasSave: boolean;
+  pendingInviteCode?: string | null;
+  isRealOnline?: boolean;
   onStart: () => void;
   onNewCareer: () => void;
+  onOpenMultiplayer: () => void;
 }
 
 export const TitleScreen: React.FC<TitleScreenProps> = ({
   hasSave,
+  pendingInviteCode,
+  isRealOnline = false,
   onStart,
   onNewCareer,
+  onOpenMultiplayer,
 }) => {
   return (
     <div className="fixed inset-0 z-20 pointer-events-none flex flex-col justify-between p-4 sm:p-8 xl:p-14 overflow-y-auto">
@@ -139,7 +146,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
           Comece com uma moto simples e um botijão P13, explore bairros, morros e rodovias sem telas de carregamento e construa a maior distribuidora de gás da cidade.
         </p>
 
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
           <button
             type="button"
             onClick={onStart}
@@ -159,12 +166,36 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
               <span>Novo Jogo</span>
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={onOpenMultiplayer}
+            className="inline-flex items-center gap-2 px-4 py-2.5 sm:px-5 sm:py-3.5 rounded-lg bg-sky-600 hover:bg-sky-500 active:translate-y-px border border-sky-400/50 text-white font-bold text-xs sm:text-sm shadow-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Users className="w-4 h-4 shrink-0" />
+            <span>
+              {pendingInviteCode
+                ? `Entrar na Sala ${pendingInviteCode}`
+                : 'Jogar Online'}
+            </span>
+            <span
+              className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                isRealOnline
+                  ? 'bg-emerald-400/20 text-emerald-200 border border-emerald-400/40'
+                  : 'bg-amber-400/20 text-amber-200 border border-amber-400/40'
+              }`}
+            >
+              {isRealOnline ? 'Online' : 'Simulado'}
+            </span>
+          </button>
+
+          <PWAInstallButton />
         </div>
       </div>
 
       {/* Single flat control-hint line at bottom */}
       <div className="relative z-10 text-[11px] sm:text-xs xl:text-sm text-slate-300 font-medium">
-        WASD Mover · Mouse Câmera · E Interagir / Entrar · Espaço Freio de Mão · H Buzina · Esc Pausar
+        WASD Mover · Mouse Câmera · E Interagir / Entrar · Espaço Freio de Mão · H Buzina · R Rádio · Esc Pausar
       </div>
     </div>
   );

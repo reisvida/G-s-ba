@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from 'react';
-import { ROAD_SEGMENTS, WORLD_POIS } from '../game/WorldLayout';
+import { CITY_LANDMARKS, CITY_PARK_RECT, ROAD_SEGMENTS, WORLD_POIS } from '../game/WorldLayout';
+import { RIVER_BOUNDS } from '../game/ProceduralCityGenerator';
 import { ActiveDeliveryPhase, DeliveryOrder } from '../types/game';
 
 interface MinimapProps {
@@ -7,10 +8,21 @@ interface MinimapProps {
   playerZ: number;
   playerYaw: number;
   trafficDots?: { x: number; z: number }[];
+  remotePlayerDots?: {
+    id: string;
+    name: string;
+    x: number;
+    z: number;
+    yaw: number;
+    colorHex: number;
+    isBot: boolean;
+  }[];
   activeOrder: DeliveryOrder | null;
   deliveryPhase: ActiveDeliveryPhase | null;
   customWaypoint: { x: number; z: number; label: string } | null;
   districtName: string;
+  streetName?: string;
+  parkedVehicles?: { typeId: string; x: number; z: number; isMoto: boolean }[];
 }
 
 export const Minimap: React.FC<MinimapProps> = ({
@@ -18,10 +30,13 @@ export const Minimap: React.FC<MinimapProps> = ({
   playerZ,
   playerYaw,
   trafficDots = [],
+  remotePlayerDots = [],
   activeOrder,
   deliveryPhase,
   customWaypoint,
   districtName,
+  streetName,
+  parkedVehicles = [],
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -60,22 +75,60 @@ export const Minimap: React.FC<MinimapProps> = ({
       ry: half + (wz - playerZ) * scale,
     });
 
+    // Draw River Channel (Rio da Cidade)
+    ctx.fillStyle = '#0c4a6e';
+    const rSouthTL = toRadar(RIVER_BOUNDS.southMinX, RIVER_BOUNDS.southMinZ);
+    const rSouthBR = toRadar(RIVER_BOUNDS.southMaxX, RIVER_BOUNDS.southMaxZ);
+    ctx.fillRect(rSouthTL.rx, rSouthTL.ry, rSouthBR.rx - rSouthTL.rx, rSouthBR.ry - rSouthTL.ry);
+    const rEastTL = toRadar(RIVER_BOUNDS.eastMinX, RIVER_BOUNDS.eastMinZ);
+    const rEastBR = toRadar(RIVER_BOUNDS.eastMaxX, RIVER_BOUNDS.eastMaxZ);
+    ctx.fillRect(rEastTL.rx, rEastTL.ry, rEastBR.rx - rEastTL.rx, rEastBR.ry - rEastTL.ry);
+
+    // Draw Praça da Matriz green square
+    const parkTL = toRadar(
+      CITY_PARK_RECT.x - CITY_PARK_RECT.w * 0.5,
+      CITY_PARK_RECT.z - CITY_PARK_RECT.d * 0.5,
+    );
+    ctx.fillStyle = '#15803d';
+    ctx.fillRect(parkTL.rx, parkTL.ry, CITY_PARK_RECT.w * scale, CITY_PARK_RECT.d * scale);
+
     // Draw Roads
     ROAD_SEGMENTS.forEach((seg) => {
       const p1 = toRadar(seg.x1, seg.z1);
       const p2 = toRadar(seg.x2, seg.z2);
       ctx.strokeStyle =
-        seg.surface === 'dirt'
-          ? '#9a5b38'
-          : seg.surface === 'alley'
-            ? '#64748b'
-            : '#334155';
+        seg.id === 'ew_ponte_rio' || seg.id === 'ew_ponte_nova'
+          ? '#64748b'
+          : seg.surface === 'dirt'
+            ? '#9a5b38'
+            : seg.surface === 'alley'
+              ? '#64748b'
+              : '#334155';
       ctx.lineWidth = Math.max(2, seg.width * scale);
       ctx.lineCap = 'round';
       ctx.beginPath();
       ctx.moveTo(p1.rx, p1.ry);
       ctx.lineTo(p2.rx, p2.ry);
       ctx.stroke();
+
+      if (seg.width >= 11 && seg.surface === 'asphalt') {
+        ctx.strokeStyle = 'rgba(250, 204, 21, 0.28)';
+        ctx.lineWidth = 0.7;
+        ctx.beginPath();
+        ctx.moveTo(p1.rx, p1.ry);
+        ctx.lineTo(p2.rx, p2.ry);
+        ctx.stroke();
+      }
+    });
+
+    // Draw Civic Landmarks (Church, School)
+    CITY_LANDMARKS.forEach((lm) => {
+      if (lm.kind === 'bus_stop' || lm.kind === 'plaza' || lm.kind === 'bridge') return;
+      const { rx, ry } = toRadar(lm.x, lm.z);
+      ctx.fillStyle = lm.kind === 'church' ? '#c084fc' : '#38bdf8';
+      ctx.beginPath();
+      ctx.rect(rx - 2.6, ry - 2.6, 5.2, 5.2);
+      ctx.fill();
     });
 
     // Draw POIs (Depot, Gas Stations, Workshops, Wholesale)
@@ -103,6 +156,19 @@ export const Minimap: React.FC<MinimapProps> = ({
       ctx.beginPath();
       ctx.arc(rx, ry, 2.0, 0, Math.PI * 2);
       ctx.fill();
+    }
+
+    // Draw Parked Owned Fleet Vehicles (Moto & Picape)
+    for (let i = 0; i < parkedVehicles.length; i++) {
+      const pv = parkedVehicles[i];
+      const { rx, ry } = toRadar(pv.x, pv.z);
+      ctx.fillStyle = pv.isMoto ? '#38bdf8' : '#fb923c';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.rect(rx - 3.2, ry - 3.2, 6.4, 6.4);
+      ctx.fill();
+      ctx.stroke();
     }
 
     // Draw Active Target Route & Pin
@@ -154,6 +220,27 @@ export const Minimap: React.FC<MinimapProps> = ({
       ctx.stroke();
     }
 
+    // Draw Remote Multiplayer Players (colored ring + initial)
+    for (let i = 0; i < remotePlayerDots.length; i++) {
+      const rp = remotePlayerDots[i];
+      const tp = toRadar(rp.x, rp.z);
+      const dx = tp.rx - half;
+      const dy = tp.ry - half;
+      const dist = Math.hypot(dx, dy);
+      const maxR = half - 7;
+      const mx = dist > maxR ? half + (dx / dist) * maxR : tp.rx;
+      const my = dist > maxR ? half + (dy / dist) * maxR : tp.ry;
+      const hexCss = `#${rp.colorHex.toString(16).padStart(6, '0')}`;
+
+      ctx.fillStyle = hexCss;
+      ctx.beginPath();
+      ctx.arc(mx, my, 4.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+    }
+
     // Draw Player Directional Arrow at Center
     ctx.save();
     ctx.translate(half, half);
@@ -178,7 +265,7 @@ export const Minimap: React.FC<MinimapProps> = ({
     ctx.beginPath();
     ctx.arc(half, half, half - 1.5, 0, Math.PI * 2);
     ctx.stroke();
-  }, [playerX, playerZ, playerYaw, trafficDots, activeOrder, deliveryPhase, customWaypoint]);
+  }, [playerX, playerZ, playerYaw, trafficDots, remotePlayerDots, parkedVehicles, activeOrder, deliveryPhase, customWaypoint]);
 
   return (
     <div className="flex flex-col items-center shrink-0">
@@ -190,9 +277,14 @@ export const Minimap: React.FC<MinimapProps> = ({
           className="w-full h-full block rounded-full"
         />
       </div>
-      <div className="mt-1 xl:mt-1.5 px-2 xl:px-2.5 py-0.5 rounded bg-slate-950/90 border border-white/10 text-[10px] xl:text-[11px] font-semibold text-slate-200 tracking-wide whitespace-nowrap max-w-[84px] xl:max-w-none truncate">
+      <div className="mt-1 xl:mt-1.5 px-2 xl:px-2.5 py-0.5 rounded bg-slate-950/90 border border-white/10 text-[10px] xl:text-[11px] font-semibold text-slate-200 tracking-wide whitespace-nowrap max-w-[92px] xl:max-w-[144px] truncate text-center">
         {districtName}
       </div>
+      {streetName && (
+        <div className="hidden xl:block mt-0.5 px-2 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/30 text-[9.5px] font-semibold text-emerald-200 tracking-wide whitespace-nowrap max-w-[148px] truncate text-center">
+          {streetName}
+        </div>
+      )}
     </div>
   );
 };

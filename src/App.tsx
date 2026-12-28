@@ -2,9 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { GameHud } from './components/GameHud';
 import { MobileControls } from './components/MobileControls';
 import { PauseModal } from './components/PauseModal';
+import { LeaderboardModal } from './components/LeaderboardModal';
+import { OfflineIndicator } from './components/PWAInstallModal';
 import { SmartphoneOverlay } from './components/SmartphoneOverlay';
 import { TitleScreen } from './components/TitleScreen';
+import { MultiplayerModal } from './components/multiplayer/MultiplayerModal';
+import { MultiplayerHud } from './components/multiplayer/MultiplayerHud';
 import { GameEngine } from './game/GameEngine';
+import { MultiplayerManager, MultiplayerManagerState } from './multiplayer/MultiplayerManager';
 import { HudSnapshot, NotificationToast } from './types/game';
 
 export default function App() {
@@ -14,6 +19,13 @@ export default function App() {
   const [hud, setHud] = useState<HudSnapshot | null>(null);
   const [hasSave, setHasSave] = useState(false);
   const [phoneOpen, setPhoneOpen] = useState(false);
+  const [leaderboardOpen, setLeaderboardOpen] = useState(false);
+  const [mpModalOpen, setMpModalOpen] = useState(false);
+  const [mpManager, setMpManager] = useState<MultiplayerManager | null>(null);
+  const [mpState, setMpState] = useState<MultiplayerManagerState | null>(null);
+  const lastMpStatusRef = useRef<string | null>(null);
+  const lastMpNoticeRef = useRef<string | null>(null);
+  const openedInviteRef = useRef(false);
   const [toasts, setToasts] = useState<NotificationToast[]>([]);
   const [levelUpBanner, setLevelUpBanner] = useState<{
     level: number;
@@ -32,7 +44,10 @@ export default function App() {
   };
 
   const [showTouchControls, setShowTouchControls] = useState(isTouchOrCompact);
+  const [cameraSensitivity, setCameraSensitivity] = useState(1.0);
+  const [cinematicMode, setCinematicMode] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [assetLoadProgress, setAssetLoadProgress] = useState<number>(1);
   const [isPortraitMobile, setIsPortraitMobile] = useState(() => {
     if (typeof window === 'undefined') return false;
     return window.innerHeight > window.innerWidth && window.innerWidth < 640;
@@ -115,16 +130,54 @@ export default function App() {
       onLevelUp: (level, title, perk) => {
         setLevelUpBanner({ level, title, perk });
       },
+      onAssetProgress: (progress) => {
+        setAssetLoadProgress(progress);
+      },
     });
 
     engineRef.current = engine;
     setHasSave(engine.hasSavedGame());
+
+    const mp = new MultiplayerManager();
+    setMpManager(mp);
+    engine.bindMultiplayerManager(mp);
+    const unsubMp = mp.subscribe((st) => {
+      setMpState(st);
+      if (st.pendingInviteCode && !openedInviteRef.current) {
+        openedInviteRef.current = true;
+        setMpModalOpen(true);
+      }
+      const nextStatus = st.room?.status ?? null;
+      if (
+        (nextStatus === 'countdown' || nextStatus === 'playing') &&
+        lastMpStatusRef.current !== nextStatus &&
+        lastMpStatusRef.current !== 'playing'
+      ) {
+        setMpModalOpen(false);
+        setPhoneOpen(false);
+      }
+      lastMpStatusRef.current = nextStatus;
+
+      if (st.lastNotice && st.lastNotice !== lastMpNoticeRef.current) {
+        lastMpNoticeRef.current = st.lastNotice;
+        pushToast({
+          title: 'Multiplayer',
+          detail: st.lastNotice,
+          tone: 'info',
+        });
+      }
+    });
 
     const handleGlobalShortcut = (e: KeyboardEvent) => {
       if (e.code === 'Tab' || e.code === 'KeyP' || e.code === 'KeyM') {
         if (engineRef.current) {
           e.preventDefault();
           setPhoneOpen((prev) => !prev);
+        }
+      } else if (e.code === 'KeyL') {
+        if (engineRef.current) {
+          e.preventDefault();
+          setLeaderboardOpen((prev) => !prev);
         }
       }
     };
@@ -133,6 +186,9 @@ export default function App() {
 
     return () => {
       window.removeEventListener('keydown', handleGlobalShortcut);
+      unsubMp();
+      mp.dispose();
+      setMpManager(null);
       engine.dispose();
       engineRef.current = null;
     };
@@ -145,10 +201,19 @@ export default function App() {
       {/* Isolated 3D WebGL Canvas Mount Container */}
       <div ref={mountRef} className="fixed inset-0 w-full h-full" />
 
+      {/* Discreet async GLB asset preload indicator (auto-hides instantly on fallback/complete) */}
+      {assetLoadProgress < 1 && (
+        <div className="fixed top-3 left-1/2 -translate-x-1/2 z-50 pointer-events-none px-3 py-1 rounded-lg bg-slate-950/90 border border-white/15 text-[11px] font-semibold text-slate-200 shadow-lg">
+          Carregando modelos 3D... {Math.round(assetLoadProgress * 100)}%
+        </div>
+      )}
+
       {/* Title Screen Overlay */}
       {hud?.mode === 'TITLE_MENU' && (
         <TitleScreen
           hasSave={hasSave}
+          pendingInviteCode={mpState?.pendingInviteCode}
+          isRealOnline={mpState?.isRealOnline ?? false}
           onStart={() => {
             if (isTouchOrCompact()) {
               requestLandscapeMode();
@@ -162,6 +227,7 @@ export default function App() {
             engine?.resetCareer();
             setHasSave(true);
           }}
+          onOpenMultiplayer={() => setMpModalOpen(true)}
         />
       )}
 
@@ -203,6 +269,9 @@ export default function App() {
             onCycleCamera={() => engine?.cycleCameraMode()}
             onToggleMute={() => engine?.toggleMute()}
             onToggleMusic={() => engine?.toggleMusic()}
+            onCycleRadioStation={(dir) => engine?.cycleRadioStation(dir)}
+            onSelectRadioStation={(id) => engine?.selectRadioStation(id)}
+            onNextRadioContent={() => engine?.nextRadioContent()}
             onToggleFullscreen={toggleFullscreen}
             onPause={() => {
               setPhoneOpen(false);
@@ -211,17 +280,28 @@ export default function App() {
             onInteract={() => engine?.triggerInteract()}
             onToggleVehicle={() => engine?.toggleVehicleMount()}
             onDismissLevelUp={() => setLevelUpBanner(null)}
+            onOpenLeaderboard={() => setLeaderboardOpen(true)}
           />
 
           {showTouchControls && !phoneOpen && (
             <MobileControls
               inVehicle={hud.inVehicle}
+              cameraMode={hud.cameraMode}
+              cameraSettings={hud.cameraSettings}
               interactionPrompt={hud.interactionPrompt}
               onJoystick={(jx, jy) => engine?.setTouchJoystick(jx, jy)}
               onPedals={(t, b, h) => engine?.setTouchPedals(t, b, h)}
+              onSprint={(s) => engine?.setTouchSprint(s)}
+              onJump={() => engine?.triggerJump()}
+              onCycleCamera={() => engine?.cycleCameraMode()}
+              onRotateCamera={(dx, dy) => engine?.rotateCamera(dx, dy)}
+              onQuickRotate={(rad) => engine?.quickRotateCamera(rad)}
+              onResetCamera={() => engine?.resetCameraBehind()}
+              onLookBehind={() => engine?.lookBehindCamera()}
               onInteract={() => engine?.triggerInteract()}
               onToggleVehicle={() => engine?.toggleVehicleMount()}
               onHorn={() => engine?.triggerHorn()}
+              onCycleRadio={() => engine?.cycleRadioStation(1)}
             />
           )}
 
@@ -250,6 +330,30 @@ export default function App() {
               onUpgradePart={(part) => engine.upgradeVehiclePart(part)}
               onRefuel={() => engine.refuelActiveVehicle(true)}
               onRepair={() => engine.repairActiveVehicle(true)}
+              onOpenLeaderboard={() => {
+                setPhoneOpen(false);
+                setLeaderboardOpen(true);
+              }}
+              onClaimAchievement={(id) => engine.claimAchievementReward(id)}
+              onOpenMultiplayer={() => {
+                setPhoneOpen(false);
+                setMpModalOpen(true);
+              }}
+            />
+          )}
+
+          {mpManager && mpState?.room && (
+            <MultiplayerHud
+              mpState={mpState}
+              mpManager={mpManager}
+              phoneOpen={phoneOpen}
+              onHorn={() => engine?.triggerHorn()}
+              onOpenLobbyModal={() => setMpModalOpen(true)}
+              onExitToSolo={async () => {
+                await mpManager.leaveRoom();
+                engine?.exitMultiplayerToSolo();
+                setMpModalOpen(false);
+              }}
             />
           )}
         </>
@@ -262,6 +366,9 @@ export default function App() {
           musicEnabled={hud.musicEnabled}
           weather={hud.weather}
           showTouchControls={showTouchControls}
+          sensitivity={cameraSensitivity}
+          cameraMode={hud.cameraMode}
+          cameraSettings={hud.cameraSettings}
           onResume={() => engine.setMode('PLAYING')}
           onToggleMute={() => engine.toggleMute()}
           onToggleMusic={() => engine.toggleMusic()}
@@ -269,14 +376,75 @@ export default function App() {
             manualTouchOverrideRef.current = true;
             setShowTouchControls((v) => !v);
           }}
+          onSetSensitivity={(s) => {
+            setCameraSensitivity(s);
+            engine.setCameraSensitivity(s);
+          }}
+          onSetCameraMode={(mode) => engine.setCameraMode(mode)}
+          onUpdateCameraSettings={(patch) => engine.updateCameraSettings(patch)}
+          onResetCamera={() => engine.resetCameraBehind()}
           onSetTime={(h) => engine.setTimePreset(h)}
           onSetWeather={(w) => engine.setWeatherPreset(w)}
+          cinematicMode={cinematicMode}
+          onToggleCinematicMode={() => {
+            const next = !cinematicMode;
+            setCinematicMode(next);
+            engine.setCinematicMode(next);
+          }}
+          graphicsSettings={hud.graphicsSettings}
+          fpsEstimate={hud.fpsEstimate}
+          onSetGraphicsPreset={(preset) => engine.setGraphicsPreset(preset)}
+          onUpdateGraphicsSettings={(patch) => engine.updateGraphicsSettings(patch)}
           onResetCareer={() => {
             engine.resetCareer();
             setHasSave(true);
           }}
         />
       )}
+
+      {/* Local Leaderboard & Route Personal Bests Modal */}
+      {leaderboardOpen && hud && engine && (
+        <LeaderboardModal
+          leaderboard={hud.leaderboard}
+          currentDistrict={hud.currentDistrictName}
+          onClose={() => setLeaderboardOpen(false)}
+          onFocusRoute={(r) => {
+            engine.focusRoute(r);
+            setLeaderboardOpen(false);
+          }}
+          onResetLeaderboard={() => {
+            engine.resetLeaderboard();
+          }}
+        />
+      )}
+
+      {/* Multiplayer Lobby / Create / Join Modal */}
+      {mpModalOpen && mpManager && mpState && (
+        <MultiplayerModal
+          mpState={mpState}
+          mpManager={mpManager}
+          inMatch={Boolean(
+            mpState.room &&
+              (mpState.room.status === 'countdown' ||
+                mpState.room.status === 'playing' ||
+                mpState.room.status === 'finished'),
+          )}
+          onClose={() => {
+            if (mpState.pendingInviteCode) {
+              mpManager.clearPendingInviteCode();
+            }
+            setMpModalOpen(false);
+          }}
+          onReturnToSolo={async () => {
+            await mpManager.leaveRoom();
+            engine?.exitMultiplayerToSolo();
+            setMpModalOpen(false);
+          }}
+        />
+      )}
+
+      {/* Static Offline Status Toast */}
+      <OfflineIndicator />
     </div>
   );
 }

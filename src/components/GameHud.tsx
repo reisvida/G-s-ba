@@ -9,14 +9,18 @@ import {
   Minimize2,
   Music,
   Pause,
+  Radio,
   Smartphone,
+  Sparkles,
   Sun,
   Volume2,
   VolumeX,
   Wrench,
+  Trophy,
 } from 'lucide-react';
-import { HudSnapshot, NotificationToast } from '../types/game';
+import { HudSnapshot, NotificationToast, RadioStationId } from '../types/game';
 import { Minimap } from './Minimap';
+import { VehicleRadioHud } from './VehicleRadioHud';
 
 interface GameHudProps {
   hud: HudSnapshot;
@@ -29,11 +33,15 @@ interface GameHudProps {
   onCycleCamera: () => void;
   onToggleMute: () => void;
   onToggleMusic: () => void;
+  onCycleRadioStation: (dir: 1 | -1) => void;
+  onSelectRadioStation: (stationId: RadioStationId) => void;
+  onNextRadioContent: () => void;
   onToggleFullscreen: () => void;
   onPause: () => void;
   onInteract: () => void;
   onToggleVehicle: () => void;
   onDismissLevelUp: () => void;
+  onOpenLeaderboard: () => void;
 }
 
 export const GameHud: React.FC<GameHudProps> = ({
@@ -47,12 +55,17 @@ export const GameHud: React.FC<GameHudProps> = ({
   onCycleCamera,
   onToggleMute,
   onToggleMusic,
+  onCycleRadioStation,
+  onSelectRadioStation,
+  onNextRadioContent,
   onToggleFullscreen,
   onPause,
   onInteract,
   onToggleVehicle,
   onDismissLevelUp,
+  onOpenLeaderboard,
 }) => {
+  const [mobileRadioDrawerOpen, setMobileRadioDrawerOpen] = React.useState(false);
   const hours = Math.floor(hud.gameTimeMinutes / 60)
     .toString()
     .padStart(2, '0');
@@ -65,9 +78,21 @@ export const GameHud: React.FC<GameHudProps> = ({
   const totalCarried = hud.loadedCylinders + (hud.carryingOnFoot ? 1 : 0);
 
   return (
-    <div className="fixed inset-0 z-10 pointer-events-none flex flex-col justify-between p-2.5 xl:p-5">
+    <div className="fixed inset-0 z-30 pointer-events-none flex flex-col justify-between p-2.5 xl:p-5 select-none">
+      {/* Industrial Smog & Fuel Vapor Atmosphere Vignette Filter */}
+      {hud.smogFactor > 0.05 && (
+        <div
+          className="pointer-events-none fixed inset-0 z-0 transition-opacity duration-700"
+          style={{
+            opacity: Math.min(0.52, hud.smogFactor * 0.62),
+            background:
+              'radial-gradient(circle at center, transparent 36%, rgba(186, 168, 142, 0.24) 74%, rgba(125, 110, 88, 0.44) 100%)',
+          }}
+        />
+      )}
+
       {/* TOP PERIMETER ROW */}
-      <div className="flex items-start justify-between gap-2 xl:gap-4">
+      <div className="flex items-start justify-between gap-2 xl:gap-4 relative z-30">
         {/* Top-Left: Minimap + Cash + Level + Time/Weather */}
         <div className="flex items-start gap-2 xl:gap-3.5 pointer-events-auto min-w-0">
           <Minimap
@@ -75,10 +100,13 @@ export const GameHud: React.FC<GameHudProps> = ({
             playerZ={hud.playerPos.z}
             playerYaw={hud.playerPos.yaw}
             trafficDots={hud.trafficDots}
+            remotePlayerDots={hud.remotePlayerDots}
             activeOrder={hud.activeOrder}
             deliveryPhase={hud.deliveryPhase}
             customWaypoint={hud.customWaypoint}
             districtName={hud.currentDistrictName}
+            streetName={hud.currentStreetName}
+            parkedVehicles={hud.parkedVehicles}
           />
 
           <div className="rounded-xl bg-slate-950/90 border border-white/15 px-2.5 xl:px-3.5 py-1.5 xl:py-2.5 shadow-lg space-y-1 xl:space-y-1.5 w-[116px] xl:w-auto xl:min-w-[168px]">
@@ -100,8 +128,8 @@ export const GameHud: React.FC<GameHudProps> = ({
               </div>
             </div>
 
-            {/* Clock & Weather */}
-            <div className="flex items-center gap-1.5 xl:gap-2 text-[10px] xl:text-[11px] text-slate-300 font-mono-tabular pt-0.5">
+            {/* Clock & Weather & Smog Status */}
+            <div className="flex items-center gap-1.5 xl:gap-2 text-[10px] xl:text-[11px] text-slate-300 font-mono-tabular pt-0.5 flex-wrap">
               <span>D{hud.dayCount} · {hours}:{mins}</span>
               <span aria-hidden="true">·</span>
               <span className="inline-flex items-center gap-1 capitalize font-sans truncate">
@@ -114,6 +142,11 @@ export const GameHud: React.FC<GameHudProps> = ({
                 )}
                 <span className="hidden xl:inline">{hud.weather}</span>
               </span>
+              {hud.smogFactor >= 0.35 && (
+                <span className="inline-flex items-center gap-1 rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-amber-300 border border-amber-500/35">
+                  🏭 {hud.smogFactor > 0.65 ? 'Smog Industrial' : 'Névoa'}
+                </span>
+              )}
             </div>
           </div>
         </div>
@@ -168,6 +201,37 @@ export const GameHud: React.FC<GameHudProps> = ({
                   {String(Math.ceil(hud.activeOrder.timeRemainingSec)).padStart(3, '0')}s
                 </div>
               </div>
+
+              {/* Real-time Personal Best / Ghost Target Route Comparison */}
+              {hud.activeRouteRecord && (
+                <>
+                  <div className="h-7 xl:h-8 w-px bg-slate-800" />
+                  <div className="text-center font-mono-tabular">
+                    <div className="text-[9px] xl:text-[10px] font-bold text-amber-400 flex items-center justify-center gap-0.5">
+                      <Trophy className="w-2.5 h-2.5" />
+                      <span>{hud.activeRouteRecord.bestTimeSec !== null ? 'SEU RECORDE' : 'META OURO'}</span>
+                    </div>
+                    <div className="font-display text-base xl:text-xl font-extrabold text-amber-300 leading-none">
+                      {hud.activeRouteRecord.bestTimeSec !== null
+                        ? `${hud.activeRouteRecord.bestTimeSec}s`
+                        : `< ${hud.activeRouteRecord.goldTimeSec}s`}
+                    </div>
+                    {hud.activeRouteRecord.bestTimeSec !== null && hud.activeDeliveryElapsedSec > 0 && (
+                      <div className="text-[9px] font-bold mt-0.5">
+                        {hud.activeDeliveryElapsedSec <= hud.activeRouteRecord.bestTimeSec ? (
+                          <span className="text-emerald-400">
+                            -{(hud.activeRouteRecord.bestTimeSec - hud.activeDeliveryElapsedSec).toFixed(1)}s
+                          </span>
+                        ) : (
+                          <span className="text-red-400">
+                            +{(hud.activeDeliveryElapsedSec - hud.activeRouteRecord.bestTimeSec).toFixed(1)}s
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
           ) : (
             <div className="rounded-xl bg-slate-950/85 border border-white/10 px-3.5 py-1.5 text-[11px] xl:text-xs text-slate-300">
@@ -190,6 +254,19 @@ export const GameHud: React.FC<GameHudProps> = ({
               <span className={`font-bold ${hud.fuel < 20 ? 'text-red-400' : 'text-emerald-400'}`}>
                 Comb. {hud.fuel}%
               </span>
+              {hud.inVehicle && (
+                <>
+                  <span className="text-slate-600">|</span>
+                  <button
+                    type="button"
+                    onClick={() => setMobileRadioDrawerOpen(true)}
+                    className="pointer-events-auto inline-flex items-center gap-1 font-bold text-amber-300 cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <Radio className="w-3 h-3 shrink-0" />
+                    <span>{hud.radio.frequency}</span>
+                  </button>
+                </>
+              )}
             </div>
           )}
 
@@ -200,20 +277,42 @@ export const GameHud: React.FC<GameHudProps> = ({
           )}
         </div>
 
-        {/* Top-Right: Smartphone, Camera, Audio, Fullscreen & Pause Buttons */}
-        <div className="flex items-center gap-1.5 xl:gap-2 pointer-events-auto shrink-0">
+        {/* Top-Right: Smartphone, Leaderboard, Camera, Audio, Fullscreen & Pause Buttons */}
+        <div className="flex items-center gap-1.5 xl:gap-2 pointer-events-auto shrink-0 z-30">
           <button
             type="button"
-            onClick={onTogglePhone}
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenLeaderboard();
+            }}
+            title="Placar de Líderes & Recordes de Rotas (L)"
+            aria-label="Placar de Líderes"
+            className="flex h-9 xl:h-11 px-2.5 xl:px-3 rounded-xl bg-slate-950/90 hover:bg-slate-900 border border-white/15 text-amber-400 items-center gap-1.5 shadow-lg transition-transform active:scale-95 cursor-pointer relative"
+          >
+            <Trophy className="w-4 h-4 text-amber-400 shrink-0" />
+            <span className="hidden sm:inline font-bold text-xs text-white">Recordes</span>
+            {hud.leaderboard.totalGoldMedals > 0 && (
+              <span className="font-mono-tabular text-[9px] font-black px-1.5 py-0.5 rounded-full bg-amber-500 text-slate-950 leading-none">
+                {hud.leaderboard.totalGoldMedals}🥇
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onTogglePhone();
+            }}
             aria-label="Celular"
-            className={`relative h-9 xl:h-11 px-2.5 xl:px-3.5 rounded-xl border font-bold text-xs flex items-center gap-1.5 xl:gap-2 shadow-lg transition-colors cursor-pointer ${
+            className={`relative h-9 xl:h-11 px-2.5 xl:px-3.5 rounded-xl border font-bold text-xs flex items-center gap-1.5 xl:gap-2 shadow-lg transition-transform active:scale-95 cursor-pointer ${
               phoneOpen
                 ? 'bg-amber-500 border-amber-300 text-slate-950'
                 : 'bg-slate-950/90 hover:bg-slate-900 border-white/15 text-white'
             }`}
           >
             <Smartphone className="w-4 h-4 shrink-0" />
-            <span className="hidden xl:inline">Celular</span>
+            <span className="hidden sm:inline">Celular</span>
             {hud.availableOrders.length > 0 && !phoneOpen && (
               <span className="font-mono-tabular px-1.5 py-0.5 rounded bg-amber-500 text-slate-950 text-[10px] font-extrabold leading-none">
                 {hud.availableOrders.length}
@@ -223,22 +322,31 @@ export const GameHud: React.FC<GameHudProps> = ({
 
           <button
             type="button"
-            onClick={onCycleCamera}
-            title="Alternar Câmera (C)"
+            onClick={(e) => {
+              e.stopPropagation();
+              onCycleCamera();
+            }}
+            title="Alternar Câmera (C / 1ª Pessoa / 3ª Pessoa)"
             aria-label="Alternar Câmera"
-            className="hidden sm:flex w-9 h-9 xl:w-11 xl:h-11 rounded-xl bg-slate-950/90 hover:bg-slate-900 border border-white/15 text-slate-200 items-center justify-center shadow-lg cursor-pointer"
+            className="flex w-9 h-9 xl:w-11 xl:h-11 rounded-xl bg-slate-950/90 hover:bg-slate-900 border border-white/15 text-slate-200 items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer relative"
           >
-            <Camera className="w-4 h-4" />
+            <Camera className="w-4 h-4 text-sky-400" />
+            <span className="absolute -bottom-1 -right-1 font-mono-tabular text-[8px] font-black px-1 rounded bg-slate-900 border border-sky-400/60 text-sky-300">
+              {hud.cameraMode === 'first_person' ? '1P' : '3P'}
+            </span>
           </button>
 
           <button
             type="button"
-            onClick={onToggleMusic}
-            title="Música Ambiente"
-            aria-label="Música Ambiente"
-            className={`hidden xl:flex w-11 h-11 rounded-xl border items-center justify-center shadow-lg cursor-pointer ${
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleMusic();
+            }}
+            title="Ligar / Desligar Rádio"
+            aria-label="Ligar ou Desligar Rádio"
+            className={`hidden xl:flex w-11 h-11 rounded-xl border items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer ${
               hud.musicEnabled
-                ? 'bg-amber-500/20 border-amber-400 text-amber-300'
+                ? 'bg-slate-950/90 hover:bg-slate-900 border-amber-400 text-amber-300'
                 : 'bg-slate-950/90 hover:bg-slate-900 border-white/15 text-slate-400'
             }`}
           >
@@ -247,10 +355,13 @@ export const GameHud: React.FC<GameHudProps> = ({
 
           <button
             type="button"
-            onClick={onToggleMute}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleMute();
+            }}
             title="Silenciar / Ativar Som"
             aria-label="Silenciar ou Ativar Som"
-            className="w-9 h-9 xl:w-11 xl:h-11 rounded-xl bg-slate-950/90 hover:bg-slate-900 border border-white/15 text-slate-200 flex items-center justify-center shadow-lg cursor-pointer"
+            className="w-9 h-9 xl:w-11 xl:h-11 rounded-xl bg-slate-950/90 hover:bg-slate-900 border border-white/15 text-slate-200 flex items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer"
           >
             {hud.muted ? (
               <VolumeX className="w-4 h-4 text-red-400" />
@@ -261,10 +372,13 @@ export const GameHud: React.FC<GameHudProps> = ({
 
           <button
             type="button"
-            onClick={onToggleFullscreen}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleFullscreen();
+            }}
             title="Tela Cheia / Horizontal"
             aria-label="Tela Cheia"
-            className="hidden sm:flex w-9 h-9 xl:w-11 xl:h-11 rounded-xl bg-slate-950/90 hover:bg-slate-900 border border-white/15 text-slate-200 items-center justify-center shadow-lg cursor-pointer"
+            className="hidden sm:flex w-9 h-9 xl:w-11 xl:h-11 rounded-xl bg-slate-950/90 hover:bg-slate-900 border border-white/15 text-slate-200 items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer"
           >
             {isFullscreen ? (
               <Minimize2 className="w-4 h-4 text-amber-400" />
@@ -275,10 +389,13 @@ export const GameHud: React.FC<GameHudProps> = ({
 
           <button
             type="button"
-            onClick={onPause}
+            onClick={(e) => {
+              e.stopPropagation();
+              onPause();
+            }}
             title="Pausar (Esc)"
             aria-label="Pausar"
-            className="w-9 h-9 xl:w-11 xl:h-11 rounded-xl bg-slate-950/90 hover:bg-slate-900 border border-white/15 text-slate-200 flex items-center justify-center shadow-lg cursor-pointer"
+            className="w-9 h-9 xl:w-11 xl:h-11 rounded-xl bg-slate-950/90 hover:bg-slate-900 active:bg-slate-800 border border-white/15 text-slate-200 flex items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer"
           >
             <Pause className="w-4 h-4" />
           </button>
@@ -316,6 +433,19 @@ export const GameHud: React.FC<GameHudProps> = ({
             <span className={`font-bold ${hud.fuel < 20 ? 'text-red-400' : 'text-emerald-400'}`}>
               Comb. {hud.fuel}%
             </span>
+            {hud.inVehicle && (
+              <>
+                <span className="text-slate-600">|</span>
+                <button
+                  type="button"
+                  onClick={() => setMobileRadioDrawerOpen(true)}
+                  className="pointer-events-auto inline-flex items-center gap-1 font-bold text-amber-300 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Radio className="w-3 h-3 shrink-0" />
+                  <span>{hud.radio.frequency}</span>
+                </button>
+              </>
+            )}
           </div>
         )}
       </div>
@@ -367,6 +497,19 @@ export const GameHud: React.FC<GameHudProps> = ({
             </div>
           ))}
         </div>
+
+        {/* Bottom-Center Vehicle Radio Tuner & Station Selector */}
+        {hud.inVehicle && (
+          <VehicleRadioHud
+            radio={hud.radio}
+            showTouchControls={showTouchControls}
+            mobileDrawerOpen={mobileRadioDrawerOpen}
+            onCloseMobileDrawer={() => setMobileRadioDrawerOpen(false)}
+            onCycleStation={onCycleRadioStation}
+            onSelectStation={onSelectRadioStation}
+            onNextContent={onNextRadioContent}
+          />
+        )}
 
         {/* Bottom-Right Vehicle Telemetry & Cargo Cluster */}
         {!showTouchControls && (

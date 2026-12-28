@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a" />
+      <stop offset="100%" stop-color="#090e1c" />
+    </linearGradient>
+    <linearGradient id="tankGrad" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="48%" stop-color="#1d6fe8" />
+      <stop offset="100%" stop-color="#1e3a8a" />
+    </linearGradient>
+    <linearGradient id="flameGrad" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0%" stop-color="#ea580c" />
+      <stop offset="55%" stop-color="#f59e0b" />
+      <stop offset="100%" stop-color="#fef08a" />
+    </linearGradient>
+  </defs>
+
+  <!-- Full-bleed dark navy canvas -->
+  <rect width="512" height="512" rx="96" fill="url(#bgGrad)" />
+  <circle cx="256" cy="264" r="196" fill="#1e293b" opacity="0.55" />
+
+  <!-- Top Protective Collar (Alça P13) -->
+  <path
+    d="M196 118 H316 L302 164 H210 Z"
+    fill="none"
+    stroke="#38bdf8"
+    stroke-width="14"
+    stroke-linejoin="round"
+  />
+  <!-- Brass Valve & Safety Cap -->
+  <rect x="242" y="84" width="28" height="38" rx="6" fill="#f59e0b" />
+  <rect x="226" y="74" width="60" height="16" rx="6" fill="#fbbf24" />
+
+  <!-- P13 Rounded Steel Body -->
+  <rect
+    x="152"
+    y="160"
+    width="208"
+    height="244"
+    rx="74"
+    fill="url(#tankGrad)"
+    stroke="#7dd3fc"
+    stroke-width="7"
+  />
+
+  <!-- Center Weld Seam -->
+  <line x1="158" y1="282" x2="354" y2="282" stroke="#1e3a8a" stroke-width="5" opacity="0.7" />
+
+  <!-- Bottom Base Ring -->
+  <rect
+    x="178"
+    y="394"
+    width="156"
+    height="28"
+    rx="10"
+    fill="#0f172a"
+    stroke="#38bdf8"
+    stroke-width="6"
+  />
+
+  <!-- Golden Gas Flame Emblem -->
+  <path
+    d="M256 212 C288 250 300 282 288 314 C278 338 234 338 224 314 C212 284 232 248 256 212 Z"
+    fill="url(#flameGrad)"
+  />
+  <path
+    d="M256 256 C272 278 276 296 268 310 C262 320 250 320 244 310 C236 296 242 276 256 256 Z"
+    fill="#ffffff"
+    opacity="0.92"
+  />
+</svg>
