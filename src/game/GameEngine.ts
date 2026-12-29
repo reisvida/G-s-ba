@@ -1060,7 +1060,7 @@ export class GameEngine {
         if (this.disposed) return;
         this.realCityProgress = { pct, label };
         this.pushHudSnapshot();
-      });
+      }, this.assetManager);
       if (this.disposed) return;
       if (!ok || !mgr.isRealCityActive() || !mgr.builtScene || !mgr.cityModel) {
         console.warn('[GameEngine] Barra Mansa OSM indisponível — mantendo cidade procedural.');
@@ -7580,7 +7580,8 @@ export class GameEngine {
 
   private getRealCityLodParams(): {
     chunkRadius: number;
-    lodRadius: number;
+    buildingRadius: number;
+    maxBuildings: number;
     treeRadius: number;
     maxTrees: number;
     fogNear: number;
@@ -7590,7 +7591,8 @@ export class GameEngine {
     if (tier === 'low') {
       return {
         chunkRadius: 170,
-        lodRadius: 380,
+        buildingRadius: 155,
+        maxBuildings: 46,
         treeRadius: 115,
         maxTrees: 85,
         fogNear: 110,
@@ -7600,28 +7602,31 @@ export class GameEngine {
     if (this.isMobileViewport) {
       return {
         chunkRadius: 170,
-        lodRadius: 430,
-        treeRadius: 135,
-        maxTrees: 120,
-        fogNear: 120,
-        fogFar: 255,
+        buildingRadius: 165,
+        maxBuildings: 56,
+        treeRadius: 130,
+        maxTrees: 110,
+        fogNear: 115,
+        fogFar: 250,
       };
     }
     if (tier === 'medium') {
       return {
         chunkRadius: 225,
-        lodRadius: 520,
+        buildingRadius: 205,
+        maxBuildings: 76,
         treeRadius: 155,
-        maxTrees: 165,
+        maxTrees: 155,
         fogNear: 155,
         fogFar: 360,
       };
     }
     return {
       chunkRadius: 280,
-      lodRadius: 680,
+      buildingRadius: 245,
+      maxBuildings: 108,
       treeRadius: 195,
-      maxTrees: 240,
+      maxTrees: 220,
       fogNear: 205,
       fogFar: 520,
     };
@@ -7635,13 +7640,21 @@ export class GameEngine {
       linFog.near = p.fogNear;
       linFog.far = p.fogFar;
     }
+    const camDir = new THREE.Vector3();
+    this.camera.getWorldDirection(camDir);
+    const fLen = Math.hypot(camDir.x, camDir.z) || 1;
     this.realCityManager?.builtScene?.updateCulling?.(
       px,
       pz,
       p.chunkRadius,
-      p.lodRadius,
+      p.buildingRadius,
       p.treeRadius,
       p.maxTrees,
+      p.maxBuildings,
+      this.camera.position.x,
+      this.camera.position.z,
+      camDir.x / fLen,
+      camDir.z / fLen,
     );
   }
 
@@ -8013,6 +8026,7 @@ export class GameEngine {
     this.renderer.domElement.removeEventListener('wheel', this.onWheel);
 
     this.world.dispose();
+    this.realCityManager?.dispose?.();
     this.audio.dispose();
     this.textures.dispose();
     this.assetManager.dispose();

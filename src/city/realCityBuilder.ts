@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import type { ElevationModel } from './elevationLoader';
 import {
+  buildGlbInstancedCity,
+  type GlbInstancedCityHandle,
+  type SharedGlbAssetLoader,
+} from './glbBuildingCatalog';
+import {
   OsmCompactDataset,
   RealCustomerHouse,
   RealRoadSegment,
@@ -26,6 +31,9 @@ export interface BuiltRealCityScene {
   drawCallsEstimate: number;
   visibleChunks: number;
   totalChunks: number;
+  visibleGlbInstances: number;
+  loadedGlbPrototypes: number;
+  failedGlbPrototypes: number;
   buildingsNearCorridor: number;
   spawnNearestBldgDist: number;
   getSurfaceY: (x: number, z: number) => number;
@@ -33,10 +41,16 @@ export interface BuiltRealCityScene {
     px: number,
     pz: number,
     maxDist?: number,
-    lodDist?: number,
+    buildingDist?: number,
     treeRadius?: number,
     maxTrees?: number,
+    maxBuildings?: number,
+    camPosX?: number,
+    camPosZ?: number,
+    camFwdX?: number,
+    camFwdZ?: number,
   ) => void;
+  dispose: () => void;
 }
 
 const CLIENT_FIRST_NAMES = [
@@ -103,62 +117,6 @@ function createAsphaltTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-function createFacadeWindowTexture(baseHex: string, accentHex: string): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 128;
-  canvas.height = 128;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    ctx.fillStyle = baseHex;
-    ctx.fillRect(0, 0, 128, 128);
-
-    ctx.fillStyle = 'rgba(0,0,0,0.035)';
-    for (let i = 0; i < 300; i++) {
-      const x = (i * 53) % 128;
-      const y = (i * 37) % 128;
-      ctx.fillRect(x, y, 3, 2);
-    }
-
-    ctx.fillStyle = accentHex;
-    ctx.fillRect(0, 0, 128, 7);
-    ctx.fillStyle = 'rgba(15,23,42,0.08)';
-    ctx.fillRect(0, 122, 128, 6);
-
-    const drawWindow = (wx: number, wy: number, ww: number, wh: number) => {
-      ctx.fillStyle = '#d6d3d1';
-      ctx.fillRect(wx - 3, wy - 3, ww + 6, wh + 6);
-      const grad = ctx.createLinearGradient(wx, wy, wx, wy + wh);
-      grad.addColorStop(0, '#334155');
-      grad.addColorStop(0.55, '#1e293b');
-      grad.addColorStop(1, '#263449');
-      ctx.fillStyle = grad;
-      ctx.fillRect(wx, wy, ww, wh);
-      ctx.fillStyle = 'rgba(226,232,240,0.16)';
-      ctx.beginPath();
-      ctx.moveTo(wx, wy);
-      ctx.lineTo(wx + ww * 0.48, wy);
-      ctx.lineTo(wx, wy + wh * 0.72);
-      ctx.closePath();
-      ctx.fill();
-      ctx.fillStyle = '#cbd5e1';
-      ctx.fillRect(wx + ww * 0.5 - 1.2, wy, 2.4, wh);
-      ctx.fillRect(wx, wy + wh * 0.55, ww, 2);
-      ctx.fillStyle = '#a8a29e';
-      ctx.fillRect(wx - 4, wy + wh + 2, ww + 8, 4);
-    };
-
-    drawWindow(16, 36, 34, 44);
-    drawWindow(78, 36, 34, 44);
-  }
-
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.anisotropy = 2;
-  return tex;
-}
-
 export function getBarraMansaDistrictInfo(x: number, z: number): {
   district: RealCustomerHouse['district'];
   label: string;
@@ -180,18 +138,20 @@ export function getBarraMansaDistrictInfo(x: number, z: number): {
 
 /**
  * Builds the chunked, terrain-draped 3D city of Barra Mansa + Vista Alegre + Rio Paraíba do Sul:
- * - Smoothed vertex-colored 3D terrain mesh (1 draw call)
- * - River water surfaces & grass banks (1 draw call)
- * - Bridges with elevated decks, concrete guard-rails (guarda-corpo), and pillars (pilares)
- * - 280m chunks with merged roads, sidewalks, window-textured buildings, roofs, and distant LOD boxes (<200 calls)
- * - Instanced trees seated on terrain strictly outside road corridors and rivers
+ * - Smoothed two-tier vertex-colored 3D terrain mesh flattened near road corridors
+ * - River water surfaces & grass banks
+ * - Bridges with elevated decks, concrete guard-rails, and pillars
+ * - 220m chunks with merged roads, sidewalks, dashed yellow centerlines
+ * - 100% CC0 GLB houses & shops via shared InstancedMesh pools (ZERO procedural box buildings)
+ * - Instanced urban trees seated on terrain strictly outside road corridors and rivers
  */
-export function buildRealCityScene(
+export async function buildRealCityScene(
   dataset: OsmCompactDataset,
   roadGraph: RealRoadGraph,
   collisionSystem: RealCityCollisionSystem,
   elevation: ElevationModel,
-): BuiltRealCityScene {
+  sharedGlbLoader?: SharedGlbAssetLoader,
+): Promise<BuiltRealCityScene> {
   const rootGroup = new THREE.Group();
   rootGroup.name = 'RealCity_BarraMansa';
 
@@ -209,7 +169,7 @@ export function buildRealCityScene(
 
   const bounds = dataset.meta.bounds ?? { minX: -760, maxX: 2860, minZ: -380, maxZ: 3740 };
 
-  // --- 0. TWO-TIER 3D SMOOTHED TERRAIN (Coarse full-city 48x54 + Local 32x32 near player = ~7.2k tris) ---
+  // --- 0. TWO-TIER 3D SMOOTHED TERRAIN ---
   const tMinX = elevation.minX;
   const tMaxX = elevation.maxX;
   const tMinZ = elevation.minZ;
@@ -260,7 +220,6 @@ export function buildRealCityScene(
       elevation.sampleTerrainY(vx, vz - halfCellZ),
       elevation.sampleTerrainY(vx, vz + halfCellZ),
     );
-    // Lower coarse terrain envelope cleanly so 63m quads can never bridge ABOVE local terrain or streets
     const vy = Math.max(elevation.waterLevelY - 1.9, yMin - 0.55);
     tPos.setY(i, vy);
     colorForElevation(yc, tmpCol);
@@ -271,34 +230,29 @@ export function buildRealCityScene(
   coarseGeo.setAttribute('color', new THREE.BufferAttribute(tCols, 3));
   coarseGeo.computeVertexNormals();
 
-  const coarseTerrainMesh = new THREE.Mesh(
-    coarseGeo,
-    new THREE.MeshLambertMaterial({
-      vertexColors: true,
-      polygonOffset: true,
-      polygonOffsetFactor: 4,
-      polygonOffsetUnits: 4,
-    }),
-  );
+  const coarseMat = new THREE.MeshLambertMaterial({
+    vertexColors: true,
+    polygonOffset: true,
+    polygonOffsetFactor: 4,
+    polygonOffsetUnits: 4,
+  });
+  const coarseTerrainMesh = new THREE.Mesh(coarseGeo, coarseMat);
   coarseTerrainMesh.receiveShadow = true;
   areasGroup.add(coarseTerrainMesh);
 
-  // Local detailed terrain patch (420m x 420m, 48x48 segs -> 8.75m cells, ~4.6k tris) snapped every 16m
   const LOCAL_PATCH_SIZE = 420;
   const LOCAL_PATCH_SEGS = 48;
   const localTerrainGeo = new THREE.PlaneGeometry(LOCAL_PATCH_SIZE, LOCAL_PATCH_SIZE, LOCAL_PATCH_SEGS, LOCAL_PATCH_SEGS);
   localTerrainGeo.rotateX(-Math.PI / 2);
   const localCols = new Float32Array(localTerrainGeo.attributes.position.count * 3);
   localTerrainGeo.setAttribute('color', new THREE.BufferAttribute(localCols, 3));
-  const localTerrainMesh = new THREE.Mesh(
-    localTerrainGeo,
-    new THREE.MeshLambertMaterial({
-      vertexColors: true,
-      polygonOffset: true,
-      polygonOffsetFactor: 1,
-      polygonOffsetUnits: 1,
-    }),
-  );
+  const localMat = new THREE.MeshLambertMaterial({
+    vertexColors: true,
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1,
+  });
+  const localTerrainMesh = new THREE.Mesh(localTerrainGeo, localMat);
   localTerrainMesh.receiveShadow = true;
   localTerrainMesh.frustumCulled = false;
   areasGroup.add(localTerrainMesh);
@@ -349,7 +303,7 @@ export function buildRealCityScene(
     localTerrainGeo.computeVertexNormals();
   };
 
-  // --- 1. PRECOMPUTE BRIDGE DECK ELEVATIONS SO BRIDGES SPAN SMOOTHLY ABOVE WATER ---
+  // --- 1. PRECOMPUTE BRIDGE DECK ELEVATIONS ---
   const vehicleSegments = roadGraph.segments.filter(
     (s) => s.type !== 'footway' && s.type !== 'steps' && s.type !== 'path',
   );
@@ -361,7 +315,6 @@ export function buildRealCityScene(
   for (const [, node] of roadGraph.nodesMap) {
     if (!node.isBridge) continue;
     const rawY = elevation.sampleTerrainY(node.x, node.z);
-    // Check if node connects to any non-bridge approach street
     const touchesLandRoad = node.edges.some((e) => !e.isBridge);
     bridgeNodeHeights.set(
       node.id,
@@ -369,7 +322,6 @@ export function buildRealCityScene(
     );
   }
 
-  // Smooth bridge node heights across multi-segment spans so the deck never dips into riverbeds
   for (let pass = 0; pass < 8; pass++) {
     const updates: [string, number][] = [];
     for (const [id, curH] of bridgeNodeHeights) {
@@ -406,7 +358,6 @@ export function buildRealCityScene(
     return elevation.sampleTerrainY(x, z);
   };
 
-  // Spatial bridge lookup for fast vehicle/GPS surfaceY
   const bridgeCellSize = 48;
   const bridgeGrid = new Map<string, RealRoadSegment[]>();
   for (let i = 0; i < roadGraph.bridgeSegments.length; i++) {
@@ -448,7 +399,6 @@ export function buildRealCityScene(
     return elevation.sampleTerrainY(x, z) + 0.23;
   };
 
-  // Spatial road corridor clear check
   const roadCheckCell = 64;
   const roadCheckGrid = new Map<string, RealRoadSegment[]>();
   for (let i = 0; i < vehicleSegments.length; i++) {
@@ -579,6 +529,10 @@ export function buildRealCityScene(
     }
   });
 
+  const disposableGeos: THREE.BufferGeometry[] = [coarseGeo, localTerrainGeo];
+  const disposableMats: THREE.Material[] = [coarseMat, localMat];
+  const disposableTexs: THREE.Texture[] = [];
+
   if (waterPositions.length > 0) {
     const waterGeo = new THREE.BufferGeometry();
     waterGeo.setAttribute('position', new THREE.Float32BufferAttribute(waterPositions, 3));
@@ -591,6 +545,8 @@ export function buildRealCityScene(
       side: THREE.DoubleSide,
     });
     areasGroup.add(new THREE.Mesh(waterGeo, waterMat));
+    disposableGeos.push(waterGeo);
+    disposableMats.push(waterMat);
   }
 
   if (parkPositions.length > 0) {
@@ -606,9 +562,11 @@ export function buildRealCityScene(
       polygonOffsetUnits: 2,
     });
     areasGroup.add(new THREE.Mesh(parkGeo, parkMat));
+    disposableGeos.push(parkGeo);
+    disposableMats.push(parkMat);
   }
 
-  // --- 3. CHUNKED 220m x 220m MERGED INFRASTRUCTURE + BUILDINGS + UNTEXTURED LOD ---
+  // --- 3. CHUNKED 220m x 220m MERGED ROAD INFRASTRUCTURE (NO BOX BUILDINGS!) ---
   const CHUNK_SIZE = 220;
 
   interface ChunkMeshBuffers {
@@ -624,15 +582,6 @@ export function buildRealCityScene(
     infraNorm: number[];
     infraCol: number[];
     infraIdx: number[];
-    wallPos: number[];
-    wallNorm: number[];
-    wallUv: number[];
-    wallCol: number[];
-    wallIdx: number[];
-    lodPos: number[];
-    lodNorm: number[];
-    lodCol: number[];
-    lodIdx: number[];
   }
 
   const chunkMap = new Map<string, ChunkMeshBuffers>();
@@ -655,22 +604,12 @@ export function buildRealCityScene(
         infraNorm: [],
         infraCol: [],
         infraIdx: [],
-        wallPos: [],
-        wallNorm: [],
-        wallUv: [],
-        wallCol: [],
-        wallIdx: [],
-        lodPos: [],
-        lodNorm: [],
-        lodCol: [],
-        lodIdx: [],
       };
       chunkMap.set(k, cb);
     }
     return cb;
   };
 
-  // Precompute intersection miter nodes
   const nodeMaxWidth = new Map<
     string,
     { x: number; z: number; maxW: number; deg: number; isBridge: boolean }
@@ -717,7 +656,6 @@ export function buildRealCityScene(
     cb.infraIdx.push(b, b + 1, b + 2, b + 1, b + 3, b + 2);
   };
 
-  // Subdivide road segments wherever relief/curvature requires it so vertices always stay +0.20..0.28m above terrain
   vehicleSegments.forEach((seg) => {
     const dx = seg.x2 - seg.x1;
     const dz = seg.z2 - seg.z1;
@@ -795,7 +733,6 @@ export function buildRealCityScene(
       cb.infraIdx.push(sv0, sv0 + 1, sv0 + 2, sv0 + 1, sv0 + 3, sv0 + 2);
     }
 
-    // Dashed yellow centerline merged into chunk infra buffer
     if (seg.width >= 6.2 && len >= 10) {
       const inset = Math.min(3.5, len * 0.16);
       const usableLen = Math.max(0, len - inset * 2);
@@ -828,14 +765,12 @@ export function buildRealCityScene(
       }
     }
 
-    // Bridge concrete deck underside, double-faced guard-rails (guarda-corpo), and pillars (pilares)
     if (seg.isBridge) {
       const y1 = endY1 + 0.16;
       const y2 = endY2 + 0.16;
       const railH = 1.05;
       const deckThick = 0.65;
 
-      // Left guard-rail (outer + inner faces)
       pushInfraQuad(
         cb,
         seg.x1 - nx * halfW, y1 - deckThick, seg.z1 - nz * halfW,
@@ -854,7 +789,6 @@ export function buildRealCityScene(
         nx, 0, nz,
         BRIDGE_COL,
       );
-      // Right guard-rail (outer + inner faces)
       pushInfraQuad(
         cb,
         seg.x2 + nx * halfW, y2 - deckThick, seg.z2 + nz * halfW,
@@ -873,7 +807,6 @@ export function buildRealCityScene(
         -nx, 0, -nz,
         BRIDGE_COL,
       );
-      // Underside deck soffit
       pushInfraQuad(
         cb,
         seg.x1 - nx * (halfW + 0.4), y1 - deckThick, seg.z1 - nz * (halfW + 0.4),
@@ -884,7 +817,6 @@ export function buildRealCityScene(
         BRIDGE_COL,
       );
 
-      // Support pillars (pilares) every ~26m down to riverbed
       const pierCount = Math.max(1, Math.floor(len / 26));
       for (let p = 0; p < pierCount; p++) {
         const ptT = (p + 0.5) / pierCount;
@@ -924,7 +856,6 @@ export function buildRealCityScene(
     }
   });
 
-  // Smooth intersection miter discs draped on junction elevation
   const DISC_SIDES = 10;
   nodeMaxWidth.forEach((info) => {
     if (info.deg < 3) return;
@@ -966,117 +897,8 @@ export function buildRealCityScene(
     }
   });
 
-  // Populate buildings + distant simplified untextured LOD boxes into 220m chunks
-  const PALETTE_COLORS = [
-    new THREE.Color(0xe8e4dc),
-    new THREE.Color(0xe6d8be),
-    new THREE.Color(0xdfd3c3),
-    new THREE.Color(0xd5dde2),
-    new THREE.Color(0xdce2d5),
-    new THREE.Color(0xe6cfc6),
-  ];
-  const ROOF_COLORS = [
-    new THREE.Color(0x8b4c2d),
-    new THREE.Color(0x7c462b),
-    new THREE.Color(0x935334),
-    new THREE.Color(0x7a5444),
-  ];
-
-  const validBuildings = collisionSystem.validBuildings;
-  validBuildings.forEach((b, bIdx) => {
-    const cb = getChunk(b.centerX, b.centerZ);
-    const wallCol = PALETTE_COLORS[bIdx % PALETTE_COLORS.length];
-    const roofCol = ROOF_COLORS[bIdx % ROOF_COLORS.length];
-
-    const pts = b.points;
-    if (pts.length < 3) return;
-    const contourPts = signedArea2D(pts) < 0 ? [...pts].reverse() : pts;
-    const edgeCount = contourPts.length;
-    const baseY = b.baseY;
-    const topY = b.topY;
-    const vFloors = Math.max(1, (topY - baseY) / 3.0);
-
-    for (let i = 0; i < edgeCount; i++) {
-      const p1 = contourPts[i];
-      const p2 = contourPts[(i + 1) % edgeCount];
-      const dx = p2[0] - p1[0];
-      const dz = p2[1] - p1[1];
-      const len = Math.hypot(dx, dz);
-      if (len < 0.12) continue;
-
-      const nx = dz / len;
-      const nz = -dx / len;
-      const uLen = Math.max(0.5, len / 4.2);
-
-      const vBase = cb.wallPos.length / 3;
-      cb.wallPos.push(
-        p1[0], baseY, p1[1],
-        p2[0], baseY, p2[1],
-        p1[0], topY, p1[1],
-        p2[0], topY, p2[1],
-      );
-      cb.wallNorm.push(nx, 0, nz, nx, 0, nz, nx, 0, nz, nx, 0, nz);
-      cb.wallUv.push(0, 0, uLen, 0, 0, vFloors, uLen, vFloors);
-      for (let v = 0; v < 4; v++) {
-        cb.wallCol.push(wallCol.r, wallCol.g, wallCol.b);
-      }
-      cb.wallIdx.push(vBase, vBase + 2, vBase + 1, vBase + 1, vBase + 2, vBase + 3);
-    }
-
-    // Roof merged into chunk infra buffer (saves 1 full draw call per chunk!)
-    const contour = contourPts.map((p) => new THREE.Vector2(p[0], p[1]));
-    const triangles = THREE.ShapeUtils.triangulateShape(contour, []);
-    if (triangles.length > 0) {
-      const rBase = cb.infraPos.length / 3;
-      const ry = topY + 0.01;
-      for (let i = 0; i < edgeCount; i++) {
-        cb.infraPos.push(contourPts[i][0], ry, contourPts[i][1]);
-        cb.infraNorm.push(0, 1, 0);
-        cb.infraCol.push(roofCol.r, roofCol.g, roofCol.b);
-      }
-      for (let t = 0; t < triangles.length; t++) {
-        const tri = triangles[t];
-        if (tri[0] < edgeCount && tri[1] < edgeCount && tri[2] < edgeCount) {
-          cb.infraIdx.push(rBase + tri[0], rBase + tri[2], rBase + tri[1]);
-        }
-      }
-    }
-
-    // Simplified LOD box (5 quads = 20 verts, untextured box with deep skirt for distant coarse terrain)
-    const lx0 = b.minX;
-    const lx1 = b.maxX;
-    const lz0 = b.minZ;
-    const lz1 = b.maxZ;
-    const lodBaseY = baseY - 1.35;
-    const lb = cb.lodPos.length / 3;
-    cb.lodPos.push(
-      lx0, lodBaseY, lz1, lx1, lodBaseY, lz1, lx0, topY, lz1, lx1, topY, lz1,
-      lx1, lodBaseY, lz0, lx0, lodBaseY, lz0, lx1, topY, lz0, lx0, topY, lz0,
-      lx1, lodBaseY, lz1, lx1, lodBaseY, lz0, lx1, topY, lz1, lx1, topY, lz0,
-      lx0, lodBaseY, lz0, lx0, lodBaseY, lz1, lx0, topY, lz0, lx0, topY, lz1,
-      lx0, topY, lz1, lx1, topY, lz1, lx0, topY, lz0, lx1, topY, lz0,
-    );
-    cb.lodNorm.push(
-      0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1,
-      0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1,
-      1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0,
-      -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0,
-      0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0,
-    );
-    for (let v = 0; v < 16; v++) {
-      cb.lodCol.push(wallCol.r, wallCol.g, wallCol.b);
-    }
-    for (let v = 0; v < 4; v++) {
-      cb.lodCol.push(roofCol.r, roofCol.g, roofCol.b);
-    }
-    for (let face = 0; face < 5; face++) {
-      const f = lb + face * 4;
-      cb.lodIdx.push(f, f + 1, f + 2, f + 1, f + 3, f + 2);
-    }
-  });
-
-  // Shared fast mobile materials across ALL chunks (only 3 detail calls + 1 LOD call per chunk!)
   const asphaltTex = createAsphaltTexture();
+  disposableTexs.push(asphaltTex);
   const sharedAsphaltMat = new THREE.MeshLambertMaterial({
     map: asphaltTex,
     color: 0xffffff,
@@ -1089,28 +911,17 @@ export function buildRealCityScene(
     vertexColors: true,
     side: THREE.FrontSide,
   });
-  const sharedWallMaterial = new THREE.MeshLambertMaterial({
-    map: createFacadeWindowTexture('#f4f4f2', '#dcdbd6'),
-    color: 0xffffff,
-    vertexColors: true,
-    side: THREE.FrontSide,
-  });
-  const sharedLodMaterial = new THREE.MeshLambertMaterial({
-    vertexColors: true,
-    side: THREE.FrontSide,
-  });
+  disposableMats.push(sharedAsphaltMat, sharedInfraMaterial);
 
   interface ChunkRuntimeRef {
-    detailGroup: THREE.Group;
-    lodGroup: THREE.Group;
+    group: THREE.Group;
     cx: number;
     cz: number;
   }
   const chunkRefs: ChunkRuntimeRef[] = [];
 
   chunkMap.forEach((cb) => {
-    const detailGroup = new THREE.Group();
-    const lodGroup = new THREE.Group();
+    const chunkGroup = new THREE.Group();
 
     if (cb.infraPos.length > 0) {
       const geo = new THREE.BufferGeometry();
@@ -1121,7 +932,8 @@ export function buildRealCityScene(
       geo.computeBoundingSphere();
       const mesh = new THREE.Mesh(geo, sharedInfraMaterial);
       mesh.receiveShadow = true;
-      detailGroup.add(mesh);
+      chunkGroup.add(mesh);
+      disposableGeos.push(geo);
     }
 
     if (cb.asphaltPos.length > 0) {
@@ -1133,36 +945,13 @@ export function buildRealCityScene(
       geo.computeBoundingSphere();
       const mesh = new THREE.Mesh(geo, sharedAsphaltMat);
       mesh.receiveShadow = true;
-      detailGroup.add(mesh);
+      chunkGroup.add(mesh);
+      disposableGeos.push(geo);
     }
 
-    if (cb.wallPos.length > 0) {
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.Float32BufferAttribute(cb.wallPos, 3));
-      geo.setAttribute('normal', new THREE.Float32BufferAttribute(cb.wallNorm, 3));
-      geo.setAttribute('uv', new THREE.Float32BufferAttribute(cb.wallUv, 2));
-      geo.setAttribute('color', new THREE.Float32BufferAttribute(cb.wallCol, 3));
-      geo.setIndex(cb.wallIdx);
-      geo.computeBoundingSphere();
-      const mesh = new THREE.Mesh(geo, sharedWallMaterial);
-      mesh.receiveShadow = true;
-      detailGroup.add(mesh);
-    }
-
-    if (cb.lodPos.length > 0) {
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.Float32BufferAttribute(cb.lodPos, 3));
-      geo.setAttribute('normal', new THREE.Float32BufferAttribute(cb.lodNorm, 3));
-      geo.setAttribute('color', new THREE.Float32BufferAttribute(cb.lodCol, 3));
-      geo.setIndex(cb.lodIdx);
-      geo.computeBoundingSphere();
-      lodGroup.add(new THREE.Mesh(geo, sharedLodMaterial));
-    }
-
-    if (detailGroup.children.length > 0 || lodGroup.children.length > 0) {
-      buildingsGroup.add(detailGroup);
-      buildingsGroup.add(lodGroup);
-      chunkRefs.push({ detailGroup, lodGroup, cx: cb.cx, cz: cb.cz });
+    if (chunkGroup.children.length > 0) {
+      roadsGroup.add(chunkGroup);
+      chunkRefs.push({ group: chunkGroup, cx: cb.cx, cz: cb.cz });
     }
   });
 
@@ -1175,7 +964,7 @@ export function buildRealCityScene(
     if (tx < bounds.minX + 20 || tx > bounds.maxX - 20 || tz < bounds.minZ + 20 || tz > bounds.maxZ - 20) return;
     if (
       !isClearOfAllRoads(tx, tz, 2.2) ||
-      collisionSystem.checkCircle(tx, tz, 1.8) ||
+      collisionSystem.checkCircle(tx, tz, 2.2) ||
       collisionSystem.isInsideRiverWater(tx, tz)
     ) {
       relocatedPropsCount++;
@@ -1221,13 +1010,12 @@ export function buildRealCityScene(
       const len = Math.hypot(dx, dz) || 1;
       const nx = -dz / len;
       const nz = dx / len;
-      const offset = s.width * 0.5 + 4.4;
+      const offset = s.width * 0.5 + 3.4;
       const mx = (s.x1 + s.x2) * 0.5;
       const mz = (s.z1 + s.z2) * 0.5;
       tryAddTree(mx + nx * offset, mz + nz * offset);
     });
 
-  // Low-poly (~60 tris/tree instead of 248) so even dense parks stay well under triangle budget
   const treeTrunkNonIdx = new THREE.CylinderGeometry(0.10, 0.16, 2.2, 5).toNonIndexed();
   treeTrunkNonIdx.translate(0, 1.1, 0);
   const treeCrownLowerNonIdx = new THREE.IcosahedronGeometry(1.12, 0).toNonIndexed();
@@ -1275,6 +1063,8 @@ export function buildRealCityScene(
   const treeMat = new THREE.MeshLambertMaterial({
     vertexColors: true,
   });
+  disposableGeos.push(combinedTreeGeo);
+  disposableMats.push(treeMat);
 
   const treeTotal = treePositions.length;
   const treeYArr = new Float32Array(treeTotal);
@@ -1303,10 +1093,7 @@ export function buildRealCityScene(
   let lastTreeCap = -1;
   const updateVisibleTrees = (px: number, pz: number, radius: number, maxCap: number) => {
     const cap = Math.min(treePoolCapacity, Math.max(0, maxCap));
-    if (
-      treeTotal === 0 ||
-      cap === 0
-    ) {
+    if (treeTotal === 0 || cap === 0) {
       treesMesh.count = 0;
       return;
     }
@@ -1358,22 +1145,26 @@ export function buildRealCityScene(
   };
   const spawnPos = { ...depotPos };
 
+  // Guarantee zero buildings overlap the final validated spawn radius
+  collisionSystem.pruneClearanceZone(spawnPos.x, spawnPos.z, 13.5);
+
   const depotY = getSurfaceY(depotPos.x, depotPos.z);
   const depotMarkerGroup = new THREE.Group();
   depotMarkerGroup.position.set(depotPos.x, depotY + 0.06, depotPos.z);
 
-  const bayRing = new THREE.Mesh(
-    new THREE.RingGeometry(1.38, 1.72, 24),
-    new THREE.MeshBasicMaterial({
-      color: 0x0ea5e9,
-      transparent: true,
-      opacity: 0.68,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    }),
-  );
+  const ringGeo = new THREE.RingGeometry(1.38, 1.72, 24);
+  const ringMat = new THREE.MeshBasicMaterial({
+    color: 0x0ea5e9,
+    transparent: true,
+    opacity: 0.68,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const bayRing = new THREE.Mesh(ringGeo, ringMat);
   bayRing.rotation.x = -Math.PI / 2;
   depotMarkerGroup.add(bayRing);
+  disposableGeos.push(ringGeo);
+  disposableMats.push(ringMat);
 
   const rightX = Math.cos(depotPos.yaw);
   const rightZ = -Math.sin(depotPos.yaw);
@@ -1383,20 +1174,20 @@ export function buildRealCityScene(
     const tz = depotPos.z + rightZ * candDist * side;
     if (isClearOfAllRoads(tx, tz, 0.5) && !collisionSystem.checkCircle(tx, tz, 0.9)) {
       const signY = elevation.sampleTerrainY(tx, tz) - depotY;
-      const pole = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.06, 0.08, 2.3, 6),
-        new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.5, metalness: 0.4 }),
-      );
+      const poleGeo = new THREE.CylinderGeometry(0.06, 0.08, 2.3, 6);
+      const poleMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.5, metalness: 0.4 });
+      const pole = new THREE.Mesh(poleGeo, poleMat);
       pole.position.set(tx - depotPos.x, signY + 1.15, tz - depotPos.z);
       depotMarkerGroup.add(pole);
 
-      const plaque = new THREE.Mesh(
-        new THREE.BoxGeometry(1.15, 0.42, 0.14),
-        new THREE.MeshStandardMaterial({ color: 0xea580c, roughness: 0.45 }),
-      );
+      const plaqueGeo = new THREE.BoxGeometry(1.15, 0.42, 0.14);
+      const plaqueMat = new THREE.MeshStandardMaterial({ color: 0xea580c, roughness: 0.45 });
+      const plaque = new THREE.Mesh(plaqueGeo, plaqueMat);
       plaque.position.set(tx - depotPos.x, signY + 2.35, tz - depotPos.z);
       plaque.rotation.y = depotPos.yaw;
       depotMarkerGroup.add(plaque);
+      disposableGeos.push(poleGeo, plaqueGeo);
+      disposableMats.push(poleMat, plaqueMat);
       break;
     } else {
       relocatedPropsCount++;
@@ -1472,6 +1263,8 @@ export function buildRealCityScene(
     },
   ];
 
+  const poiRingGeo = new THREE.RingGeometry(1.5, 1.85, 24);
+  disposableGeos.push(poiRingGeo);
   [
     { pt: gasPt, color: 0x22c55e },
     { pt: centroGasPt, color: 0x22c55e },
@@ -1479,22 +1272,22 @@ export function buildRealCityScene(
     { pt: wholesalePt, color: 0x3b82f6 },
   ].forEach(({ pt, color }) => {
     const py = getSurfaceY(pt.x, pt.z) + 0.05;
-    const ring = new THREE.Mesh(
-      new THREE.RingGeometry(1.5, 1.85, 24),
-      new THREE.MeshBasicMaterial({
-        color,
-        transparent: true,
-        opacity: 0.65,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-      }),
-    );
+    const mat = new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity: 0.65,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const ring = new THREE.Mesh(poiRingGeo, mat);
     ring.rotation.x = -Math.PI / 2;
     ring.position.set(pt.x, py, pt.z);
     rootGroup.add(ring);
+    disposableMats.push(mat);
   });
 
-  // --- 7. REAL CUSTOMER DELIVERY HOUSES (Vista Alegre + Centro across bridges!) ---
+  // --- 7. REAL CUSTOMER DELIVERY HOUSES (Curbside drop points clear of GLB bodies) ---
+  const validBuildings = collisionSystem.validBuildings;
   const depotNode = roadGraph.getNearestNode(depotPos.x, depotPos.z, true);
   const osmPois = dataset.pois ?? [];
 
@@ -1538,7 +1331,6 @@ export function buildRealCityScene(
       roadGraph.getStreetNameAt(proj.px, proj.pz) ||
       depotPos.streetName;
 
-    // Match nearby real OSM shop/amenity name if available
     let clientName = CLIENT_FIRST_NAMES[customers.length % CLIENT_FIRST_NAMES.length];
     for (let pi = 0; pi < osmPois.length; pi++) {
       if (Math.hypot(osmPois[pi][2] - b.centerX, osmPois[pi][3] - b.centerZ) < 28) {
@@ -1557,11 +1349,11 @@ export function buildRealCityScene(
     let dropX = proj.px + normX * curbOffset;
     let dropZ = proj.pz + normZ * curbOffset;
 
-    if (collisionSystem.checkCircle(dropX, dropZ, 0.8)) {
+    if (collisionSystem.checkCircle(dropX, dropZ, 1.0)) {
       dropX = proj.px + normX * (proj.seg.width * 0.5 + 0.35);
       dropZ = proj.pz + normZ * (proj.seg.width * 0.5 + 0.35);
     }
-    if (collisionSystem.checkCircle(dropX, dropZ, 0.6) || collisionSystem.isInsideRiverWater(dropX, dropZ)) {
+    if (collisionSystem.checkCircle(dropX, dropZ, 0.8) || collisionSystem.isInsideRiverWater(dropX, dropZ)) {
       return;
     }
 
@@ -1583,6 +1375,13 @@ export function buildRealCityScene(
     });
   });
 
+  // --- 8. MOUNT 100% CC0 GLB HOUSES & SHOPS (ZERO BOX FALLBACK!) ---
+  const glbLibrary: GlbInstancedCityHandle = await buildGlbInstancedCity(
+    validBuildings,
+    sharedGlbLoader,
+  );
+  buildingsGroup.add(glbLibrary.group);
+
   const corridorDiag = collisionSystem.measureCorridorDiagnostics(
     roadGraph.segments,
     spawnPos.x,
@@ -1590,41 +1389,75 @@ export function buildRealCityScene(
     2.0,
   );
   console.log(
-    `[RealCityDiagnostics] buildings=${validBuildings.length} removed=${collisionSystem.removedOverlapsCount} nearCorridor(<2m)=${corridorDiag.buildingsNearCorridor} spawnNearestBldg=${corridorDiag.spawnNearestBldgDist}m chunks=${chunkRefs.length} bridges=${roadGraph.bridgeSegments.length} elev=${elevation.source} trees=${treePositions.length}`,
+    `[RealCityDiagnostics] glbBuildings=${validBuildings.length} glbProtos=${glbLibrary.loadedPrototypeIds.length} failed=${glbLibrary.failedPrototypeIds.length} nearCorridor(<2m)=${corridorDiag.buildingsNearCorridor} spawnNearestBldg=${corridorDiag.spawnNearestBldgDist}m chunks=${chunkRefs.length} bridges=${roadGraph.bridgeSegments.length} elev=${elevation.source} trees=${treePositions.length}`,
   );
 
   let visibleChunks = chunkRefs.length;
+  let visibleGlbInstances = 0;
+
   const updateCulling = (
     px: number,
     pz: number,
     maxDist = 225,
-    lodDist = 520,
+    buildingDist = 200,
     treeRadius = 155,
-    maxTrees = 165,
+    maxTrees = 155,
+    maxBuildings = 75,
+    camPosX?: number,
+    camPosZ?: number,
+    camFwdX?: number,
+    camFwdZ?: number,
   ) => {
     let vis = 0;
     const pad = CHUNK_SIZE * 0.56;
-    const detailDistSq = (maxDist + pad) ** 2;
-    const lodDistSq = (lodDist + pad) ** 2;
+    const roadDistSq = (maxDist + pad) ** 2;
     for (let i = 0; i < chunkRefs.length; i++) {
       const ch = chunkRefs[i];
       const dx = ch.cx - px;
       const dz = ch.cz - pz;
-      const dSq = dx * dx + dz * dz;
-      const showDetail = dSq <= detailDistSq;
-      const showLod = !showDetail && dSq <= lodDistSq;
-      ch.detailGroup.visible = showDetail;
-      ch.lodGroup.visible = showLod;
-      if (showDetail || showLod) vis++;
+      const showRoad = dx * dx + dz * dz <= roadDistSq;
+      ch.group.visible = showRoad;
+      if (showRoad) vis++;
     }
     visibleChunks = vis;
     builtSceneRef.visibleChunks = vis;
+
+    visibleGlbInstances = glbLibrary.updateVisible(
+      px,
+      pz,
+      buildingDist,
+      maxBuildings,
+      camPosX,
+      camPosZ,
+      camFwdX,
+      camFwdZ,
+    );
+    builtSceneRef.visibleGlbInstances = visibleGlbInstances;
+
     updateLocalTerrain(px, pz);
     updateVisibleTrees(px, pz, treeRadius, maxTrees);
   };
 
+  const dispose = () => {
+    glbLibrary.dispose();
+    for (let i = 0; i < disposableGeos.length; i++) {
+      disposableGeos[i].dispose();
+    }
+    for (let i = 0; i < disposableMats.length; i++) {
+      disposableMats[i].dispose();
+    }
+    for (let i = 0; i < disposableTexs.length; i++) {
+      disposableTexs[i].dispose();
+    }
+    treesMesh.dispose();
+  };
+
   const drawCallsEstimate =
-    Math.min(8, chunkRefs.length) * 3 + 10 + (waterPositions.length > 0 ? 1 : 0) + (parkPositions.length > 0 ? 1 : 0) + 4;
+    Math.min(8, chunkRefs.length) * 2 +
+    Math.min(18, glbLibrary.loadedPrototypeIds.length) +
+    (waterPositions.length > 0 ? 1 : 0) +
+    (parkPositions.length > 0 ? 1 : 0) +
+    5;
 
   const builtSceneRef: BuiltRealCityScene = {
     rootGroup,
@@ -1643,12 +1476,17 @@ export function buildRealCityScene(
     drawCallsEstimate,
     visibleChunks,
     totalChunks: chunkRefs.length,
+    visibleGlbInstances,
+    loadedGlbPrototypes: glbLibrary.loadedPrototypeIds.length,
+    failedGlbPrototypes: glbLibrary.failedPrototypeIds.length,
     buildingsNearCorridor: corridorDiag.buildingsNearCorridor,
     spawnNearestBldgDist: corridorDiag.spawnNearestBldgDist,
     getSurfaceY,
     updateCulling,
+    dispose,
   };
-  updateCulling(spawnPos.x, spawnPos.z, 225, 520, 155, 165);
+
+  updateCulling(spawnPos.x, spawnPos.z, 225, 200, 155, 155, 75);
   return builtSceneRef;
 }
 

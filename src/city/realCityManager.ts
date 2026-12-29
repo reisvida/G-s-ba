@@ -1,3 +1,5 @@
+import type { SharedGlbAssetLoader } from './glbBuildingCatalog';
+import { GLB_BUILDING_CATALOG } from './glbBuildingCatalog';
 import {
   applyRoadCorridorFlattening,
   buildElevationModel,
@@ -11,7 +13,7 @@ import {
   RealCustomerHouse,
   RealRoadSegment,
 } from './osmTypes';
-import { loadVistaAlegreOsmData, loadVistaAlegreOsmSync, OsmLoadSource } from './osmDataLoader';
+import { loadVistaAlegreOsmData, OsmLoadSource } from './osmDataLoader';
 import { RealRoadGraph } from './roadGraph';
 import { RealCityCollisionSystem } from './spatialCollision';
 import {
@@ -25,7 +27,7 @@ import type { WorldPOI } from '../types/game';
 /**
  * Coordinates the Barra Mansa + Vista Alegre real 3D city lifecycle:
  * OSM Overpass -> Real Elevation (Terrarium / Open-Meteo / Flat fallback) ->
- * Graph + River/Bridges -> Collision & Terrain Seating -> Chunked 3D Scene & LOD.
+ * Graph + River/Bridges -> GLB Anchor Placement & OBB Collision -> Chunked Roads + Instanced CC0 GLBs.
  */
 export class RealCityManager {
   private static instance: RealCityManager | null = null;
@@ -47,34 +49,9 @@ export class RealCityManager {
     return RealCityManager.instance;
   }
 
-  public initializeSync(): boolean {
-    if (this.isLoaded) return true;
-    const { data, source } = loadVistaAlegreOsmSync();
-    if (!data) {
-      this.loadSource = 'fallback_procedural';
-      this.auditResult = runCityAudit(null, this.roadGraph, this.collisionSystem, undefined, 'fallback_procedural');
-      return false;
-    }
-    const flatElev = buildElevationModel(
-      {
-        version: 1,
-        savedAt: Date.now(),
-        source: 'flat_fallback',
-        minX: -960,
-        maxX: 3080,
-        minZ: -580,
-        maxZ: 3980,
-        cols: 12,
-        rows: 12,
-        elevationsMeters: new Array(144).fill(0),
-      },
-      false,
-    );
-    return this.mountDataset(data, source, flatElev);
-  }
-
   public async initialize(
     onProgress?: (pct: number, label: string) => void,
+    sharedGlbLoader?: SharedGlbAssetLoader,
   ): Promise<boolean> {
     if (this.isLoaded) {
       onProgress?.(100, 'Barra Mansa pronta!');
@@ -85,6 +62,13 @@ export class RealCityManager {
     this.loadPromise = (async () => {
       try {
         onProgress?.(6, 'Iniciando mapa 3D de Barra Mansa…');
+        // Preload CC0 residential/commercial GLBs in parallel with OSM + elevation fetch (deduplicated)
+        if (sharedGlbLoader) {
+          GLB_BUILDING_CATALOG.forEach((s) => {
+            void sharedGlbLoader.loadAsset(s.kitAssetId).catch(() => {});
+          });
+        }
+
         const [{ data, source }, elevRes] = await Promise.all([
           loadVistaAlegreOsmData(onProgress),
           loadBarraMansaElevation(onProgress),
@@ -104,8 +88,8 @@ export class RealCityManager {
           .map((a) => ({ pts: a[2], width: a[3] && a[3] > 0 ? a[3] : 24 }));
         const elevation = buildElevationModel(elevRes.grid, elevRes.cached, riverPolys);
 
-        onProgress?.(86, 'Construindo bairros e vias 3D…');
-        const ok = this.mountDataset(data, source, elevation);
+        onProgress?.(86, 'Posicionando casas e comércios 3D…');
+        const ok = await this.mountDataset(data, source, elevation, sharedGlbLoader);
         onProgress?.(100, 'Barra Mansa 3D carregada!');
         return ok;
       } catch (err) {
@@ -120,11 +104,12 @@ export class RealCityManager {
     return this.loadPromise;
   }
 
-  private mountDataset(
+  private async mountDataset(
     data: OsmCompactDataset,
     source: OsmLoadSource,
     elevation: ElevationModel,
-  ): boolean {
+    sharedGlbLoader?: SharedGlbAssetLoader,
+  ): Promise<boolean> {
     const graphResult = this.roadGraph.buildFromOsm(data);
     if (graphResult.mainSegments.length < 15 || graphResult.nodesMap.size < 12) {
       console.warn('[RealCityManager] Grafo OSM insuficiente — mantendo fallback procedural.');
@@ -135,9 +120,16 @@ export class RealCityManager {
     const flattenedElevation = applyRoadCorridorFlattening(elevation, graphResult.segments);
     this.elevationModel = flattenedElevation;
     const collisionResult = this.collisionSystem.init(data, graphResult.segments, flattenedElevation);
-    const built = buildRealCityScene(data, this.roadGraph, this.collisionSystem, flattenedElevation);
+    const built = await buildRealCityScene(
+      data,
+      this.roadGraph,
+      this.collisionSystem,
+      flattenedElevation,
+      sharedGlbLoader,
+    );
     if (built.customers.length < 4) {
       console.warn('[RealCityManager] Poucos clientes alcançáveis no grafo OSM — mantendo fallback.');
+      built.dispose();
       this.loadSource = 'fallback_procedural';
       return false;
     }
@@ -184,9 +176,17 @@ export class RealCityManager {
     );
 
     console.log(
-      `[RealCityManager] Barra Mansa OSM mounted (${this.cityModel.buildings.length} buildings, ${this.cityModel.mainRoads.length} main segments, ${graphResult.bridgesCount} bridge segs, ${this.cityModel.customers.length} customers, source: ${source}, elev: ${this.cityModel.elevationSource}).`,
+      `[RealCityManager] Barra Mansa OSM mounted (${this.cityModel.buildings.length} GLB buildings across ${built.loadedGlbPrototypes} models, ${this.cityModel.mainRoads.length} main segments, ${graphResult.bridgesCount} bridge segs, ${this.cityModel.customers.length} customers, source: ${source}, elev: ${this.cityModel.elevationSource}).`,
     );
     return true;
+  }
+
+  public dispose(): void {
+    this.builtScene?.dispose();
+    this.builtScene = null;
+    this.cityModel = null;
+    this.isLoaded = false;
+    this.loadPromise = null;
   }
 
   public refreshLiveAuditMetrics(calls: number, triangles: number, fps: number): void {

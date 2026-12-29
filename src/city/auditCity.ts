@@ -239,10 +239,10 @@ export function runCityAudit(
       'Status OSM': result.osmLoaded ? 'Carregado (Vista Alegre)' : 'FALLBACK PROCEDURAL',
       'Fonte': result.source,
       'Ruas OSM': result.totalOsmRoads,
-      'Prédios OSM (total)': result.totalOsmBuildings,
-      'Removidos (rua/rio)': result.removedBuildingOverlaps,
-      'Encolhidos (calçada)': result.shrunkBuildingsCount,
-      'Renderizados (colisão==visual)': result.renderedBuildingsCount,
+      'Prédios OSM (âncoras)': result.totalOsmBuildings,
+      'Descartados (rua/rio/esquina)': result.removedBuildingOverlaps,
+      'Recuo ajustado': result.shrunkBuildingsCount,
+      'Casas/Comércios GLB (colisão==visual)': result.renderedBuildingsCount,
       'Nós / Arestas': `${result.roadGraphNodesCount} nós / ${result.roadGraphEdgesCount} arestas`,
       'Componentes / Maior': `${result.connectedComponentsCount} comp. (${result.largestComponentPct}%)`,
       'Pontes': result.bridgeSegmentsCount,
@@ -295,7 +295,7 @@ export function mountAuditOverlay(audit: CityAuditResult): void {
         <button id="audit-close-btn" style="background:none;border:none;color:#94a3b8;cursor:pointer;font-size:15px;line-height:1">×</button>
       </div>
       <div><strong>Grafo:</strong> ${audit.roadGraphNodesCount} nós | ${audit.roadGraphEdgesCount} arestas | ${audit.connectedComponentsCount} comp. (${audit.largestComponentPct}% conexo)</div>
-      <div><strong>Prédios:</strong> ${audit.renderedBuildingsCount}/${audit.totalOsmBuildings} (${audit.removedBuildingOverlaps} removidos rua/rio, ${audit.shrunkBuildingsCount} ajustados)</div>
+      <div><strong>Casas/Comércios GLB:</strong> ${audit.renderedBuildingsCount} (${audit.removedBuildingOverlaps} filtrados, ${audit.shrunkBuildingsCount} recuados)</div>
       <div><strong>Clientes:</strong> ${audit.reachableCustomersCount}/${audit.totalCandidateCustomersCount} alcançáveis via Dijkstra</div>
       <div><strong>Spawn/Depósito:</strong> ${audit.depot.streetName} (${audit.depot.onAsphalt && !audit.depot.insideBuilding ? 'asfalto livre ✓' : 'ERRO ✗'})</div>
       <div style="margin-top:5px;padding-top:5px;border-top:1px solid #334155">

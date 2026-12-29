@@ -53,6 +53,8 @@ export interface RealRoadSegment {
 
 export interface RealBuilding {
   id: string;
+  glbId: string;
+  filePath: string;
   points: [number, number][];
   minX: number;
   maxX: number;
@@ -65,8 +67,8 @@ export interface RealBuilding {
   height: number;
   baseY: number;
   topY: number;
-  wallColorHex: number;
-  roofColorHex: number;
+  yaw: number;
+  scale: number;
   streetName: string;
   doorNumber: number;
   addrStreet?: string;
