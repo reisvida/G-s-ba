@@ -232,11 +232,12 @@ export class RealCityManager {
 
   public getMinimapData(): {
     roads: { x1: number; z1: number; x2: number; z2: number; width: number; isBridge?: boolean; surface?: string }[];
+    areas: { kind: string; name: string; pts: [number, number][] }[];
     depotPos: { x: number; z: number } | null;
-    pois: { type: string; x: number; z: number }[];
+    pois: { type: string; name: string; x: number; z: number }[];
   } {
     if (!this.isRealCityActive() || !this.cityModel) {
-      return { roads: [], depotPos: null, pois: [] };
+      return { roads: [], areas: [], depotPos: null, pois: [] };
     }
     return {
       roads: this.cityModel.roads.map((s) => ({
@@ -248,9 +249,15 @@ export class RealCityManager {
         isBridge: s.isBridge,
         surface: s.type === 'footway' || s.type === 'path' ? 'alley' : 'asphalt',
       })),
+      areas: this.cityModel.dataset.areas.map((a) => ({
+        kind: a[0],
+        name: a[1],
+        pts: a[2],
+      })),
       depotPos: { x: this.cityModel.depotPos.x, z: this.cityModel.depotPos.z },
       pois: (this.builtScene?.realPois ?? []).map((p) => ({
         type: p.type,
+        name: p.name,
         x: p.x,
         z: p.z,
       })),

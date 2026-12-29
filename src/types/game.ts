@@ -671,7 +671,23 @@ export interface HudSnapshot {
     surface?: string;
   }[];
   mapDepotPos?: { x: number; z: number } | null;
-  mapPois?: { type: string; x: number; z: number }[];
+  mapPois?: { type: string; name?: string; x: number; z: number }[];
+  mapAreas?: { kind: string; name: string; pts: [number, number][] }[];
+  debugInfo?: {
+    fps: number;
+    drawCalls: number;
+    triangles: number;
+    buildingsLoaded: number;
+    buildingsRemoved: number;
+    buildingsNearCorridor: number;
+    spawnNearestBldgDist: number;
+    roadSegments: number;
+    treesCount: number;
+    relocatedProps: number;
+    visibleChunks: number;
+    totalChunks: number;
+    gameTime: string;
+  };
   inVehicle: boolean;
   activeVehicleId: VehicleTypeId;
   activeVehicleName: string;

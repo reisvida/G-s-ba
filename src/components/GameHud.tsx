@@ -7,12 +7,14 @@ import {
   Fuel,
   Maximize2,
   Minimize2,
+  Moon,
   Music,
   Pause,
   Radio,
   Smartphone,
   Sparkles,
   Sun,
+  Sunset,
   Volume2,
   VolumeX,
   Wrench,
@@ -66,7 +68,10 @@ export const GameHud: React.FC<GameHudProps> = ({
   onOpenLeaderboard,
 }) => {
   const [mobileRadioDrawerOpen, setMobileRadioDrawerOpen] = React.useState(false);
-  const hours = Math.floor(hud.gameTimeMinutes / 60)
+  const hourNum = hud.gameTimeMinutes / 60;
+  const isNight = hourNum < 6 || hourNum >= 19;
+  const isDusk = !isNight && (hourNum < 6.5 || hourNum >= 17.5);
+  const hours = Math.floor(hourNum)
     .toString()
     .padStart(2, '0');
   const mins = (hud.gameTimeMinutes % 60).toString().padStart(2, '0');
@@ -92,7 +97,7 @@ export const GameHud: React.FC<GameHudProps> = ({
       )}
 
       {/* TOP PERIMETER ROW */}
-      <div className="flex flex-wrap xl:flex-nowrap items-start justify-between gap-2 xl:gap-4 relative z-30">
+      <div className="flex flex-wrap 2xl:flex-nowrap items-start justify-between gap-2 xl:gap-4 relative z-30">
         {/* Top-Left: Minimap + Cash + Level + Time/Weather */}
         <div className="order-1 flex items-start gap-2 xl:gap-3.5 pointer-events-auto min-w-0">
           <div className="flex flex-col items-center">
@@ -113,6 +118,7 @@ export const GameHud: React.FC<GameHudProps> = ({
               mapRoads={hud.mapRoads}
               mapDepotPos={hud.mapDepotPos}
               mapPois={hud.mapPois}
+              mapAreas={hud.mapAreas}
             />
             {hud.realCityActive ? (
               <div className="mt-0.5 px-1.5 py-0.5 rounded bg-slate-950/80 border border-white/10 text-[8.5px] text-slate-300 whitespace-nowrap leading-none">
@@ -151,12 +157,24 @@ export const GameHud: React.FC<GameHudProps> = ({
               <span className="inline-flex items-center gap-1 capitalize font-sans truncate">
                 {hud.weather === 'chuva' ? (
                   <CloudRain className="w-3 h-3 xl:w-3.5 xl:h-3.5 text-sky-400 shrink-0" />
+                ) : isNight ? (
+                  <Moon className="w-3 h-3 xl:w-3.5 xl:h-3.5 text-indigo-300 shrink-0" />
+                ) : isDusk ? (
+                  <Sunset className="w-3 h-3 xl:w-3.5 xl:h-3.5 text-orange-400 shrink-0" />
                 ) : hud.weather === 'nublado' ? (
                   <Cloud className="w-3 h-3 xl:w-3.5 xl:h-3.5 text-slate-400 shrink-0" />
                 ) : (
                   <Sun className="w-3 h-3 xl:w-3.5 xl:h-3.5 text-amber-400 shrink-0" />
                 )}
-                <span className="hidden xl:inline">{hud.weather}</span>
+                <span className="hidden xl:inline">
+                  {hud.weather === 'chuva'
+                    ? 'chuva'
+                    : isNight
+                      ? 'Noite'
+                      : isDusk
+                        ? 'Entardecer'
+                        : hud.weather}
+                </span>
               </span>
               {hud.smogFactor >= 0.35 && (
                 <span className="inline-flex items-center gap-1 rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-amber-300 border border-amber-500/35">
@@ -167,8 +185,8 @@ export const GameHud: React.FC<GameHudProps> = ({
           </div>
         </div>
 
-        {/* Top-Center: Active Delivery Objective Strip (drops neatly below top row when < xl to prevent overlap) */}
-        <div className="hidden md:flex order-3 xl:order-2 w-full xl:w-auto flex-col items-center gap-1.5">
+        {/* Top-Center: Active Delivery Objective Strip (drops neatly below top row when < 2xl to prevent overlap at 1280px) */}
+        <div className="hidden md:flex order-3 2xl:order-2 w-full 2xl:w-auto flex-col items-center gap-1.5">
           {hud.activeOrder ? (
             <div className="rounded-xl bg-slate-950/90 border border-amber-500/40 px-3 py-1.5 xl:px-5 xl:py-2.5 shadow-lg flex items-center gap-3 xl:gap-6 max-w-full">
               <div>
@@ -225,26 +243,32 @@ export const GameHud: React.FC<GameHudProps> = ({
                   <div className="text-center font-mono-tabular">
                     <div className="text-[9px] xl:text-[10px] font-bold text-amber-400 flex items-center justify-center gap-0.5">
                       <Trophy className="w-2.5 h-2.5" />
-                      <span>{hud.activeRouteRecord.bestTimeSec !== null ? 'SEU RECORDE' : 'META OURO'}</span>
+                      <span>
+                        {hud.activeRouteRecord.bestTimeSec !== null && hud.activeRouteRecord.bestTimeSec <= 300
+                          ? 'SEU RECORDE'
+                          : 'META OURO'}
+                      </span>
                     </div>
                     <div className="font-display text-base xl:text-xl font-extrabold text-amber-300 leading-none">
-                      {hud.activeRouteRecord.bestTimeSec !== null
+                      {hud.activeRouteRecord.bestTimeSec !== null && hud.activeRouteRecord.bestTimeSec <= 300
                         ? `${hud.activeRouteRecord.bestTimeSec}s`
-                        : `< ${hud.activeRouteRecord.goldTimeSec}s`}
+                        : `< ${hud.activeOrder ? Math.max(35, Math.round(hud.activeOrder.distanceMeters / 8 + 30)) : hud.activeRouteRecord.goldTimeSec}s`}
                     </div>
-                    {hud.activeRouteRecord.bestTimeSec !== null && hud.activeDeliveryElapsedSec > 0 && (
-                      <div className="text-[9px] font-bold mt-0.5">
-                        {hud.activeDeliveryElapsedSec <= hud.activeRouteRecord.bestTimeSec ? (
-                          <span className="text-emerald-400">
-                            -{(hud.activeRouteRecord.bestTimeSec - hud.activeDeliveryElapsedSec).toFixed(1)}s
-                          </span>
-                        ) : (
-                          <span className="text-red-400">
-                            +{(hud.activeDeliveryElapsedSec - hud.activeRouteRecord.bestTimeSec).toFixed(1)}s
-                          </span>
-                        )}
-                      </div>
-                    )}
+                    {hud.activeRouteRecord.bestTimeSec !== null &&
+                      hud.activeRouteRecord.bestTimeSec <= 300 &&
+                      hud.activeDeliveryElapsedSec > 0 && (
+                        <div className="text-[9px] font-bold mt-0.5">
+                          {hud.activeDeliveryElapsedSec <= hud.activeRouteRecord.bestTimeSec ? (
+                            <span className="text-emerald-400">
+                              -{(hud.activeRouteRecord.bestTimeSec - hud.activeDeliveryElapsedSec).toFixed(1)}s
+                            </span>
+                          ) : (
+                            <span className="text-red-400">
+                              +{(hud.activeDeliveryElapsedSec - hud.activeRouteRecord.bestTimeSec).toFixed(1)}s
+                            </span>
+                          )}
+                        </div>
+                      )}
                   </div>
                 </>
               )}
@@ -294,7 +318,7 @@ export const GameHud: React.FC<GameHudProps> = ({
         </div>
 
         {/* Top-Right: Smartphone, Leaderboard, Camera, Audio, Fullscreen & Pause Buttons */}
-        <div className="order-2 xl:order-3 flex items-center gap-1.5 xl:gap-2 pointer-events-auto shrink-0 z-30">
+        <div className="order-2 2xl:order-3 flex items-center gap-1.5 xl:gap-2 pointer-events-auto shrink-0 z-30">
           <button
             type="button"
             onClick={(e) => {
@@ -620,6 +644,16 @@ export const GameHud: React.FC<GameHudProps> = ({
               Continuar Entregas
             </button>
           </div>
+        </div>
+      )}
+      {/* Non-public Preview Debug Telemetry Panel (?debug=1) */}
+      {hud.debugInfo && (
+        <div className="fixed bottom-4 left-4 z-40 rounded-lg bg-slate-950/90 border border-emerald-400/50 px-3 py-2 text-[10px] font-mono-tabular text-emerald-200 shadow-xl pointer-events-none leading-relaxed">
+          <div className="font-bold text-emerald-400 mb-0.5">DEBUG (?debug=1)</div>
+          <div>FPS: {hud.debugInfo.fps} · Calls: {hud.debugInfo.drawCalls} · Tris: {hud.debugInfo.triangles.toLocaleString('pt-BR')}</div>
+          <div>Prédios: {hud.debugInfo.buildingsLoaded} (rem: {hud.debugInfo.buildingsRemoved}) · Ruas: {hud.debugInfo.roadSegments}</div>
+          <div>Árvores: {hud.debugInfo.treesCount} (props reloc: {hud.debugInfo.relocatedProps}) · Hora: {hud.debugInfo.gameTime}</div>
+          <div>Corredor(&lt;2m): {hud.debugInfo.buildingsNearCorridor ?? 0} · Prédio+próx: {(hud.debugInfo.spawnNearestBldgDist ?? 0).toFixed(1)}m · Chunks: {hud.debugInfo.visibleChunks ?? 0}/{hud.debugInfo.totalChunks ?? 0}</div>
         </div>
       )}
     </div>

@@ -115,6 +115,24 @@ function isPointInPolygon(px: number, pz: number, pts: [number, number][]): bool
   return inside;
 }
 
+function hasSelfIntersection(pts: [number, number][]): boolean {
+  const n = pts.length;
+  if (n < 4) return false;
+  for (let i = 0; i < n; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % n];
+    for (let j = i + 2; j < n; j++) {
+      if (i === 0 && j === n - 1) continue;
+      const c = pts[j];
+      const d = pts[(j + 1) % n];
+      if (segmentsIntersect(a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1])) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * 2) AGENTE PRÉDIOS / COLISÃO:
  * - Strictly removes ANY building footprint whose centroid, vertex, or edge intrudes into
@@ -141,12 +159,12 @@ export class RealCityCollisionSystem {
     this.removedOverlapsCount = 0;
     this.shrunkBuildingsCount = 0;
 
-    // 1. Prepare strict road corridors (halfWidth + 1.0m clearance)
+    // 1. Prepare strict road corridors (halfWidth + full 2.05m sidewalk/setback clearance!)
     const corridors = roadSegments
       .filter((seg) => seg.type !== 'footway' && seg.type !== 'steps' && seg.type !== 'path')
       .map((seg) => {
-        const halfW = seg.width * 0.5 + 1.0;
-        const vertexMargin = seg.width * 0.5 + 0.85;
+        const sidewalkMargin = 2.05;
+        const halfW = seg.width * 0.5 + sidewalkMargin;
         return {
           x1: seg.x1,
           z1: seg.z1,
@@ -154,12 +172,10 @@ export class RealCityCollisionSystem {
           z2: seg.z2,
           halfW,
           halfWSq: halfW * halfW,
-          vertexMargin,
-          vertexMarginSq: vertexMargin * vertexMargin,
-          minX: Math.min(seg.x1, seg.x2) - halfW - 22,
-          maxX: Math.max(seg.x1, seg.x2) + halfW + 22,
-          minZ: Math.min(seg.z1, seg.z2) - halfW - 22,
-          maxZ: Math.max(seg.z1, seg.z2) + halfW + 22,
+          minX: Math.min(seg.x1, seg.x2) - halfW - 2,
+          maxX: Math.max(seg.x1, seg.x2) + halfW + 2,
+          minZ: Math.min(seg.z1, seg.z2) - halfW - 2,
+          maxZ: Math.max(seg.z1, seg.z2) + halfW + 2,
         };
       });
 
@@ -229,27 +245,32 @@ export class RealCityCollisionSystem {
         return;
       }
 
-      // Collect all corridors whose expanded AABB touches this building
-      const nearbyCorridors: typeof corridors = [];
-      let collidesWithRoadCenter = false;
+      // Test FULL exact OSM polygon (centroid, road endpoint inside, ANY edge/vertex vs road corridor + sidewalk).
+      // Never twist individual vertices (which causes self-intersecting roofs protruding onto the street!).
+      let blocksRoad = false;
       for (let i = 0; i < corridors.length; i++) {
         const c = corridors[i];
         if (maxX < c.minX || minX > c.maxX || maxZ < c.minZ || minZ > c.maxZ) continue;
-        nearbyCorridors.push(c);
-
-        // Centroid inside road corridor
-        if (pointToSegmentDistSq(cx, cz, c.x1, c.z1, c.x2, c.z2).distSq < c.halfWSq) {
-          collidesWithRoadCenter = true;
+        if (
+          isPointInPolygon(c.x1, c.z1, rawPts) ||
+          isPointInPolygon(c.x2, c.z2, rawPts) ||
+          pointToSegmentDistSq(cx, cz, c.x1, c.z1, c.x2, c.z2).distSq < c.halfWSq
+        ) {
+          blocksRoad = true;
           break;
         }
-        // Any road endpoint (intersection!) inside building polygon
-        if (isPointInPolygon(c.x1, c.z1, rawPts) || isPointInPolygon(c.x2, c.z2, rawPts)) {
-          collidesWithRoadCenter = true;
-          break;
+        for (let ei = 0; ei < rawPts.length; ei++) {
+          const p1 = rawPts[ei];
+          const p2 = rawPts[(ei + 1) % rawPts.length];
+          if (segmentToSegmentDistSq(p1[0], p1[1], p2[0], p2[1], c.x1, c.z1, c.x2, c.z2) < c.halfWSq) {
+            blocksRoad = true;
+            break;
+          }
         }
+        if (blocksRoad) break;
       }
 
-      if (collidesWithRoadCenter) {
+      if (blocksRoad) {
         this.removedOverlapsCount++;
         return;
       }
@@ -263,92 +284,50 @@ export class RealCityCollisionSystem {
           collidesWithRiver = true;
           break;
         }
+        for (let vi = 0; vi < rawPts.length; vi++) {
+          if (pointToSegmentDistSq(rawPts[vi][0], rawPts[vi][1], rc.x1, rc.z1, rc.x2, rc.z2).distSq < rc.halfWSq) {
+            collidesWithRiver = true;
+            break;
+          }
+        }
+        if (collidesWithRiver) break;
       }
       if (collidesWithRiver) {
         this.removedOverlapsCount++;
         return;
       }
 
-      // Push back vertices encroaching onto the road corridor (halfW + 0.85m)
-      let wasShrunk = false;
-      const pts: [number, number][] = rawPts.map(([vx, vz]) => {
-        let px = vx;
-        let pz = vz;
-        for (let iter = 0; iter < 2; iter++) {
-          for (let ci = 0; ci < nearbyCorridors.length; ci++) {
-            const c = nearbyCorridors[ci];
-            const hit = pointToSegmentDistSq(px, pz, c.x1, c.z1, c.x2, c.z2);
-            if (hit.distSq < c.vertexMarginSq) {
-              const dist = Math.sqrt(hit.distSq);
-              if (dist > 0.01) {
-                const push = c.vertexMargin - dist + 0.3;
-                px += ((px - hit.closestX) / dist) * push;
-                pz += ((pz - hit.closestZ) / dist) * push;
-              } else {
-                px = px + (cx - px) * 0.5;
-                pz = pz + (cz - pz) * 0.5;
-              }
-              wasShrunk = true;
-            }
-          }
-        }
-        return [Number(px.toFixed(2)), Number(pz.toFixed(2))];
-      });
-
-      // Strict final edge-to-road-centerline verification: remove any building that STILL crosses a road!
-      let stillBlocksRoad = false;
-      for (let ci = 0; ci < nearbyCorridors.length && !stillBlocksRoad; ci++) {
-        const c = nearbyCorridors[ci];
-        for (let ei = 0; ei < pts.length; ei++) {
-          const p1 = pts[ei];
-          const p2 = pts[(ei + 1) % pts.length];
-          const dSq = segmentToSegmentDistSq(p1[0], p1[1], p2[0], p2[1], c.x1, c.z1, c.x2, c.z2);
-          if (dSq < c.halfWSq) {
-            stillBlocksRoad = true;
-            break;
-          }
+      // Clean duplicate closing vertex & reject degenerate slivers
+      const pts: [number, number][] = [];
+      for (let i = 0; i < rawPts.length; i++) {
+        const cur: [number, number] = [Number(rawPts[i][0].toFixed(2)), Number(rawPts[i][1].toFixed(2))];
+        const prev = pts[pts.length - 1];
+        if (!prev || Math.hypot(cur[0] - prev[0], cur[1] - prev[1]) >= 0.15) {
+          pts.push(cur);
         }
       }
-      if (stillBlocksRoad) {
+      if (pts.length > 2 && Math.hypot(pts[0][0] - pts[pts.length - 1][0], pts[0][1] - pts[pts.length - 1][1]) < 0.2) {
+        pts.pop();
+      }
+      if (pts.length < 3 || maxX - minX < 1.8 || maxZ - minZ < 1.8 || hasSelfIntersection(pts)) {
         this.removedOverlapsCount++;
         return;
       }
 
-      // Compute clean AABB (broadphase only) and centroid after shrinking
-      minX = Infinity;
-      maxX = -Infinity;
-      minZ = Infinity;
-      maxZ = -Infinity;
-      let newCx = 0;
-      let newCz = 0;
-      for (let i = 0; i < pts.length; i++) {
-        const [px, pz] = pts[i];
-        if (px < minX) minX = px;
-        if (px > maxX) maxX = px;
-        if (pz < minZ) minZ = pz;
-        if (pz > maxZ) maxZ = pz;
-        newCx += px;
-        newCz += pz;
-      }
-      newCx /= pts.length;
-      newCz /= pts.length;
-
-      // Reject degenerate sliver polygons left over after shrinking
-      if (maxX - minX < 1.2 || maxZ - minZ < 1.2) {
-        this.removedOverlapsCount++;
-        return;
-      }
-
-      if (wasShrunk) {
-        this.shrunkBuildingsCount++;
-      }
-
+      // Realistic Brazilian residential/commercial heights: levels * 3.0m capped cleanly (3.2..18m)
+      const newCx = cx;
+      const newCz = cz;
       const rawHeight = b[0];
       const rawLevels = b[1];
       const hash = Math.abs(Math.sin(newCx * 12.9898 + newCz * 78.233 + idx) * 43758.5453) % 1;
-      let height = rawHeight > 0 ? rawHeight : rawLevels > 0 ? rawLevels * 3.2 : 3.8 + hash * 5.6;
-      if (Math.hypot(newCx, newCz) < 140 && hash > 0.6) {
-        height = 8.5 + hash * 6.5;
+      let height: number;
+      if (rawHeight > 0) {
+        height = Math.max(3.2, Math.min(18, rawHeight));
+      } else if (rawLevels > 0) {
+        height = Math.max(3.2, Math.min(18, rawLevels * 3.0));
+      } else {
+        // Most Vista Alegre houses are 1–2 floors (3.2–6.6m), occasional 3-floor (~9.0m)
+        height = hash > 0.84 ? 9.0 : hash > 0.42 ? 6.0 : 3.4;
       }
 
       const wallColorHex = WALL_PALETTES[Math.floor(hash * WALL_PALETTES.length)];
@@ -475,76 +454,84 @@ export class RealCityCollisionSystem {
     let hitX = px;
     let hitZ = pz;
 
-    const minGx = Math.floor((px - radius - 2) / this.cellSize);
-    const maxGx = Math.floor((px + radius + 2) / this.cellSize);
-    const minGz = Math.floor((pz - radius - 2) / this.cellSize);
-    const maxGz = Math.floor((pz + radius + 2) / this.cellSize);
     const rSq = radius * radius;
-    const seen = new Set<string>();
 
-    for (let gx = minGx; gx <= maxGx; gx++) {
-      for (let gz = minGz; gz <= maxGz; gz++) {
-        const list = this.grid.get(this.cellKey(gx, gz));
-        if (!list) continue;
+    // Iterative 3-pass exact circle-vs-polygon push-out so pushing out of wall A never shoves into wall B
+    for (let pass = 0; pass < 3; pass++) {
+      let anyHitPass = false;
+      const minGx = Math.floor((resX - radius - 2) / this.cellSize);
+      const maxGx = Math.floor((resX + radius + 2) / this.cellSize);
+      const minGz = Math.floor((resZ - radius - 2) / this.cellSize);
+      const maxGz = Math.floor((resZ + radius + 2) / this.cellSize);
+      const seen = new Set<string>();
 
-        for (let i = 0; i < list.length; i++) {
-          const b = list[i];
-          if (seen.has(b.id)) continue;
-          seen.add(b.id);
-          if (
-            resX + radius < b.minX ||
-            resX - radius > b.maxX ||
-            resZ + radius < b.minZ ||
-            resZ - radius > b.maxZ
-          ) {
-            continue;
-          }
+      for (let gx = minGx; gx <= maxGx; gx++) {
+        for (let gz = minGz; gz <= maxGz; gz++) {
+          const list = this.grid.get(this.cellKey(gx, gz));
+          if (!list) continue;
 
-          const pts = b.points;
-          if (pts.length < 3) continue;
-          const inside = isPointInPolygon(resX, resZ, pts);
-
-          let bestDistSq = Infinity;
-          let bestCx = resX;
-          let bestCz = resZ;
-
-          for (let ei = 0; ei < pts.length; ei++) {
-            const p1 = pts[ei];
-            const p2 = pts[(ei + 1) % pts.length];
-            const seg = pointToSegmentDistSq(resX, resZ, p1[0], p1[1], p2[0], p2[1]);
-            if (seg.distSq < bestDistSq) {
-              bestDistSq = seg.distSq;
-              bestCx = seg.closestX;
-              bestCz = seg.closestZ;
+          for (let i = 0; i < list.length; i++) {
+            const b = list[i];
+            if (seen.has(b.id)) continue;
+            seen.add(b.id);
+            if (
+              resX + radius < b.minX ||
+              resX - radius > b.maxX ||
+              resZ + radius < b.minZ ||
+              resZ - radius > b.maxZ
+            ) {
+              continue;
             }
-          }
 
-          if (inside || bestDistSq < rSq) {
-            collided = true;
-            const dist = Math.sqrt(bestDistSq);
-            let dx = inside ? bestCx - resX : resX - bestCx;
-            let dz = inside ? bestCz - resZ : resZ - bestCz;
-            if (dist > 1e-4) {
-              dx /= dist;
-              dz /= dist;
-            } else {
-              // Fallback away from polygon centroid
-              const cdx = resX - b.centerX;
-              const cdz = resZ - b.centerZ;
-              const cl = Math.hypot(cdx, cdz) || 1;
-              dx = cdx / cl;
-              dz = cdz / cl;
+            const pts = b.points;
+            if (pts.length < 3) continue;
+            const inside = isPointInPolygon(resX, resZ, pts);
+
+            let bestDistSq = Infinity;
+            let bestCx = resX;
+            let bestCz = resZ;
+
+            for (let ei = 0; ei < pts.length; ei++) {
+              const p1 = pts[ei];
+              const p2 = pts[(ei + 1) % pts.length];
+              const seg = pointToSegmentDistSq(resX, resZ, p1[0], p1[1], p2[0], p2[1]);
+              if (seg.distSq < bestDistSq) {
+                bestDistSq = seg.distSq;
+                bestCx = seg.closestX;
+                bestCz = seg.closestZ;
+              }
             }
-            const push = inside ? dist + radius + 0.06 : radius - dist + 0.04;
-            resX += dx * push;
-            resZ += dz * push;
-            accumNx += dx;
-            accumNz += dz;
-            hitX = bestCx;
-            hitZ = bestCz;
+
+            if (inside || bestDistSq < rSq) {
+              collided = true;
+              anyHitPass = true;
+              const dist = Math.sqrt(bestDistSq);
+              let dx = inside ? bestCx - resX : resX - bestCx;
+              let dz = inside ? bestCz - resZ : resZ - bestCz;
+              if (dist > 1e-4) {
+                dx /= dist;
+                dz /= dist;
+              } else {
+                const cdx = resX - b.centerX;
+                const cdz = resZ - b.centerZ;
+                const cl = Math.hypot(cdx, cdz) || 1;
+                dx = cdx / cl;
+                dz = cdz / cl;
+              }
+              const push = inside ? dist + radius + 0.08 : radius - dist + 0.05;
+              resX += dx * push;
+              resZ += dz * push;
+              if (pass === 0) {
+                accumNx += dx;
+                accumNz += dz;
+                hitX = bestCx;
+                hitZ = bestCz;
+              }
+            }
           }
         }
       }
+      if (!anyHitPass) break;
     }
 
     const nLen = Math.hypot(accumNx, accumNz);
@@ -556,6 +543,75 @@ export class RealCityCollisionSystem {
       nz: nLen > 1e-4 ? accumNz / nLen : 0,
       hitX,
       hitZ,
+    };
+  }
+
+  /**
+   * Measures exact clearance of FINAL rendered buildings against vehicle road corridors.
+   */
+  public measureCorridorDiagnostics(
+    roadSegments: RealRoadSegment[],
+    spawnX: number,
+    spawnZ: number,
+    minClearance = 2.0,
+  ): { buildingsNearCorridor: number; spawnNearestBldgDist: number } {
+    const vehicleSegs = roadSegments.filter(
+      (s) => s.type !== 'footway' && s.type !== 'steps' && s.type !== 'path',
+    );
+    let buildingsNearCorridor = 0;
+
+    for (let bi = 0; bi < this.validBuildings.length; bi++) {
+      const b = this.validBuildings[bi];
+      const pts = b.points;
+      let tooClose = false;
+      for (let si = 0; si < vehicleSegs.length && !tooClose; si++) {
+        const s = vehicleSegs[si];
+        const threshold = s.width * 0.5 + minClearance;
+        const threshSq = threshold * threshold;
+        if (
+          b.maxX < Math.min(s.x1, s.x2) - threshold ||
+          b.minX > Math.max(s.x1, s.x2) + threshold ||
+          b.maxZ < Math.min(s.z1, s.z2) - threshold ||
+          b.minZ > Math.max(s.z1, s.z2) + threshold
+        ) {
+          continue;
+        }
+        if (
+          isPointInPolygon(s.x1, s.z1, pts) ||
+          isPointInPolygon(s.x2, s.z2, pts)
+        ) {
+          tooClose = true;
+          break;
+        }
+        for (let ei = 0; ei < pts.length; ei++) {
+          const p1 = pts[ei];
+          const p2 = pts[(ei + 1) % pts.length];
+          if (segmentToSegmentDistSq(p1[0], p1[1], p2[0], p2[1], s.x1, s.z1, s.x2, s.z2) < threshSq) {
+            tooClose = true;
+            break;
+          }
+        }
+      }
+      if (tooClose) buildingsNearCorridor++;
+    }
+
+    let spawnNearestBldgDist = Infinity;
+    for (let bi = 0; bi < this.validBuildings.length; bi++) {
+      const b = this.validBuildings[bi];
+      const pts = b.points;
+      for (let ei = 0; ei < pts.length; ei++) {
+        const p1 = pts[ei];
+        const p2 = pts[(ei + 1) % pts.length];
+        const dSq = pointToSegmentDistSq(spawnX, spawnZ, p1[0], p1[1], p2[0], p2[1]).distSq;
+        if (dSq < spawnNearestBldgDist) spawnNearestBldgDist = dSq;
+      }
+    }
+
+    return {
+      buildingsNearCorridor,
+      spawnNearestBldgDist: Number.isFinite(spawnNearestBldgDist)
+        ? Number(Math.sqrt(spawnNearestBldgDist).toFixed(1))
+        : 999,
     };
   }
 

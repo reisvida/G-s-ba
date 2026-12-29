@@ -19,6 +19,7 @@ import {
   CUSTOMER_HOUSES,
   DEPOT_GARAGE_X,
   DEPOT_GARAGE_Z,
+  getSurfaceAt,
   groundHeightAt,
   PLAYABLE_RAMPS,
   ROAD_SEGMENTS,
@@ -81,6 +82,8 @@ export interface BuiltWorld {
     dt: number,
     camPos: THREE.Vector3,
     smogFactor?: number,
+    allowSplashes?: boolean,
+    isAsphaltAt?: (x: number, z: number) => boolean,
   ) => void;
   spawnBurstParticles: (x: number, y: number, z: number, colorHex: number, count?: number) => void;
   spawnExhaustPuff: (
@@ -236,12 +239,12 @@ export function buildOpenWorld(
   const realGroundGeo = new THREE.PlaneGeometry(1800, 1800);
   realGroundGeo.rotateX(-Math.PI / 2);
   const realGroundMat = new THREE.MeshStandardMaterial({
-    color: 0x6f8f5c,
-    roughness: 0.95,
+    color: 0x6c7d57,
+    roughness: 0.96,
     metalness: 0.0,
   });
   const realGroundMesh = new THREE.Mesh(realGroundGeo, realGroundMat);
-  realGroundMesh.position.y = -0.32;
+  realGroundMesh.position.y = 0.0;
   realGroundMesh.receiveShadow = true;
   realGroundMesh.visible = false;
   scene.add(realGroundMesh);
@@ -2352,29 +2355,35 @@ export function buildOpenWorld(
     (obj) => !preProceduralChildren.has(obj),
   );
 
-  // 8. 3D Floating Delivery Waypoint Beacon & GPS Route Ribbon
+  // 8. Discrete 3D Floating Delivery Pin & Subtle 3m-diameter Ground Ring
   const beaconGroup = new THREE.Group();
   const beaconCone = new THREE.Mesh(
-    new THREE.ConeGeometry(0.95, 2.2, 16),
-    new THREE.MeshBasicMaterial({ color: 0xef4444 }),
+    new THREE.ConeGeometry(0.36, 0.85, 14),
+    new THREE.MeshBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.92 }),
   );
   beaconCone.rotation.x = Math.PI;
-  beaconCone.position.y = 4.5;
+  beaconCone.position.y = 2.05;
   beaconGroup.add(beaconCone);
 
-  const beaconCyl = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.7, 0.7, 1.3, 16),
-    new THREE.MeshBasicMaterial({ color: 0xf97316, transparent: true, opacity: 0.85 }),
+  const beaconHead = new THREE.Mesh(
+    new THREE.SphereGeometry(0.32, 12, 10),
+    new THREE.MeshBasicMaterial({ color: 0xf97316, transparent: true, opacity: 0.92 }),
   );
-  beaconCyl.position.y = 6.2;
-  beaconGroup.add(beaconCyl);
+  beaconHead.position.y = 2.68;
+  beaconGroup.add(beaconHead);
 
   const beaconRing = new THREE.Mesh(
-    new THREE.RingGeometry(2.1, 2.75, 28),
-    new THREE.MeshBasicMaterial({ color: 0xef4444, side: THREE.DoubleSide }),
+    new THREE.RingGeometry(1.30, 1.52, 28),
+    new THREE.MeshBasicMaterial({
+      color: 0xef4444,
+      transparent: true,
+      opacity: 0.62,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    }),
   );
   beaconRing.rotation.x = -Math.PI / 2;
-  beaconRing.position.y = 0.14;
+  beaconRing.position.y = 0.11;
   beaconGroup.add(beaconRing);
   beaconGroup.visible = false;
   scene.add(beaconGroup);
@@ -2507,7 +2516,7 @@ export function buildOpenWorld(
       dz /= len;
       const nx = -dz * halfWidth;
       const nz = dx * halfWidth;
-      const cy = (flatGround ? 0.06 : groundHeightAt(cx, cz)) + 0.24;
+      const cy = (flatGround ? 0.085 : groundHeightAt(cx, cz)) + 0.16;
       pos.setXYZ(i * 2, cx - nx, cy, cz - nz);
       pos.setXYZ(i * 2 + 1, cx + nx, cy, cz + nz);
       const vCoord = arcLen / 3.4;
@@ -2519,9 +2528,9 @@ export function buildOpenWorld(
     gpsGeo.setDrawRange(0, segCount * 6);
   };
 
-  // 9. PARTÍCULAS GPU — Instanced Rain Streaks driven 100% on GPU vertex shader (zero CPU loop!)
-  const rainCount = 650;
-  const baseRainGeo = new THREE.BoxGeometry(0.032, 1.4, 0.032);
+  // 9. PARTÍCULAS GPU — Compact Instanced Rain Streaks strictly around camera (zero CPU loop!)
+  const rainCount = 190;
+  const baseRainGeo = new THREE.BoxGeometry(0.028, 1.25, 0.028);
   const rainGeo = new THREE.InstancedBufferGeometry();
   rainGeo.index = baseRainGeo.index;
   rainGeo.attributes.position = baseRainGeo.attributes.position;
@@ -2530,9 +2539,9 @@ export function buildOpenWorld(
 
   const rainSeeds = new Float32Array(rainCount * 4);
   for (let i = 0; i < rainCount; i++) {
-    rainSeeds[i * 4] = (Math.random() - 0.5) * 65; // offset X
-    rainSeeds[i * 4 + 1] = Math.random() * 28;     // initial phase Y
-    rainSeeds[i * 4 + 2] = (Math.random() - 0.5) * 65; // offset Z
+    rainSeeds[i * 4] = (Math.random() - 0.5) * 36; // compact offset X around camera
+    rainSeeds[i * 4 + 1] = Math.random() * 22;     // initial phase Y
+    rainSeeds[i * 4 + 2] = (Math.random() - 0.5) * 36; // compact offset Z around camera
     rainSeeds[i * 4 + 3] = 0.8 + Math.random() * 0.45; // speed multiplier
   }
   rainGeo.setAttribute('aSeed', new THREE.InstancedBufferAttribute(rainSeeds, 4));
@@ -2552,12 +2561,12 @@ export function buildOpenWorld(
       uniform vec3 uCamPos;
       varying float vFade;
       void main() {
-        float boxY = 28.0;
+        float boxY = 22.0;
         float relY = mod(aSeed.y - uTime * 27.0 * aSeed.w, boxY);
         vec3 wrapOffset = vec3(
-          mod(aSeed.x - uCamPos.x + 32.5, 65.0) - 32.5,
-          relY - 6.0,
-          mod(aSeed.z - uCamPos.z + 32.5, 65.0) - 32.5
+          mod(aSeed.x - uCamPos.x + 18.0, 36.0) - 18.0,
+          relY - 4.0,
+          mod(aSeed.z - uCamPos.z + 18.0, 36.0) - 18.0
         );
         // Subtle wind slant matching storm direction
         vec3 localPos = position;
@@ -2683,14 +2692,14 @@ export function buildOpenWorld(
     dynamicProps.update(dt);
   };
 
-  // 11. Pooled Rain Ground Splashes & Wet Asphalt Ripples
-  const maxRainSplashes = 110;
-  const splashGeo = new THREE.RingGeometry(0.04, 0.22, 10);
+  // 11. Pooled Rain Ground Splashes (subtle translucent ripples, asphalt-only!)
+  const maxRainSplashes = 28;
+  const splashGeo = new THREE.RingGeometry(0.04, 0.19, 10);
   splashGeo.rotateX(-Math.PI / 2); // Lay flat horizontally on ground
   const splashMat = new THREE.MeshBasicMaterial({
-    color: 0xbae6fd,
+    color: 0x94a3b8,
     transparent: true,
-    opacity: 0.65,
+    opacity: 0.24,
     depthWrite: false,
     side: THREE.DoubleSide,
   });
@@ -2780,17 +2789,19 @@ export function buildOpenWorld(
     dt: number,
     camPos: THREE.Vector3,
     _smogFactor = 0,
+    allowSplashes = true,
+    isAsphaltAt?: (x: number, z: number) => boolean,
   ) => {
     beaconTime += dt;
     if (gpsLine.visible) {
       gpsArrowTex.offset.y -= dt * 1.45;
     }
     if (beaconGroup.visible) {
-      beaconGroup.children[0].position.y = 4.3 + Math.sin(beaconTime * 4) * 0.35;
-      beaconGroup.children[0].rotation.y = beaconTime * 2.2;
-      beaconGroup.children[1].position.y = 6.0 + Math.sin(beaconTime * 4) * 0.35;
-      beaconGroup.children[1].rotation.y = -beaconTime * 1.6;
-      const ringScale = 1 + Math.sin(beaconTime * 4) * 0.12;
+      const bob = Math.sin(beaconTime * 3.6) * 0.2;
+      beaconGroup.children[0].position.y = 2.05 + bob;
+      beaconGroup.children[0].rotation.y = beaconTime * 1.8;
+      beaconGroup.children[1].position.y = 2.68 + bob;
+      const ringScale = 1 + Math.sin(beaconTime * 3.6) * 0.08;
       beaconRing.scale.setScalar(ringScale);
     }
 
@@ -2834,28 +2845,34 @@ export function buildOpenWorld(
 
     // GPU-driven rain particle streaks (zero CPU loop!)
     rainMesh.visible = isRaining;
-    splashInst.visible = isRaining;
+    splashInst.visible = isRaining && allowSplashes;
 
     if (isRaining) {
       rainMat.uniforms.uTime.value = beaconTime;
       rainMat.uniforms.uCamPos.value.copy(camPos);
 
-      // Spawn new splash impacts around camera view on ground
-      const newSplashes = 5;
-      let spawned = 0;
-      for (let i = 0; i < maxRainSplashes && spawned < newSplashes; i++) {
-        const sp = splashes[i];
-        if (!sp.active) {
-          sp.active = true;
-          const angle = Math.random() * Math.PI * 2;
-          const dist = 1.5 + Math.random() * 22;
-          sp.x = camPos.x + Math.cos(angle) * dist;
-          sp.z = camPos.z + Math.sin(angle) * dist;
-          sp.y = groundHeightAt(sp.x, sp.z) + 0.025;
-          sp.life = 0;
-          sp.maxLife = 0.22 + Math.random() * 0.14;
-          sp.maxScale = 1.2 + Math.random() * 0.9;
-          spawned++;
+      if (allowSplashes) {
+        // Spawn new splash impacts strictly on asphalt near camera view
+        const newSplashes = 3;
+        let spawned = 0;
+        for (let i = 0; i < maxRainSplashes && spawned < newSplashes; i++) {
+          const sp = splashes[i];
+          if (!sp.active) {
+            const angle = Math.random() * Math.PI * 2;
+            const dist = 1.5 + Math.random() * 14;
+            const sx = camPos.x + Math.cos(angle) * dist;
+            const sz = camPos.z + Math.sin(angle) * dist;
+            const onAsphalt = isAsphaltAt ? isAsphaltAt(sx, sz) : getSurfaceAt(sx, sz) === 'asphalt';
+            if (!onAsphalt) continue;
+            sp.active = true;
+            sp.x = sx;
+            sp.z = sz;
+            sp.y = (isAsphaltAt ? 0.105 : groundHeightAt(sx, sz) + 0.025);
+            sp.life = 0;
+            sp.maxLife = 0.20 + Math.random() * 0.12;
+            sp.maxScale = 0.9 + Math.random() * 0.6;
+            spawned++;
+          }
         }
       }
 

@@ -37,7 +37,8 @@ interface MinimapProps {
   routeWaypoints?: { x: number; z: number }[];
   mapRoads?: MapRoadItem[];
   mapDepotPos?: { x: number; z: number } | null;
-  mapPois?: { type: string; x: number; z: number }[];
+  mapPois?: { type: string; name?: string; x: number; z: number }[];
+  mapAreas?: { kind: string; name: string; pts: [number, number][] }[];
 }
 
 export const Minimap: React.FC<MinimapProps> = ({
@@ -57,6 +58,7 @@ export const Minimap: React.FC<MinimapProps> = ({
   mapRoads,
   mapDepotPos,
   mapPois,
+  mapAreas,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -97,7 +99,36 @@ export const Minimap: React.FC<MinimapProps> = ({
 
     const hasRealRoads = Boolean(realCityActive && mapRoads && mapRoads.length > 0);
 
-    if (!hasRealRoads) {
+    if (hasRealRoads && mapAreas && mapAreas.length > 0) {
+      // Draw real OSM waterways and parks only when present in dataset (no fake river!)
+      for (let i = 0; i < mapAreas.length; i++) {
+        const area = mapAreas[i];
+        if (!area.pts || area.pts.length < 2) continue;
+        if (area.kind === 'river') {
+          ctx.strokeStyle = '#0284c7';
+          ctx.lineWidth = 4.2;
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.beginPath();
+          for (let j = 0; j < area.pts.length; j++) {
+            const p = toRadar(area.pts[j][0], area.pts[j][1]);
+            if (j === 0) ctx.moveTo(p.rx, p.ry);
+            else ctx.lineTo(p.rx, p.ry);
+          }
+          ctx.stroke();
+        } else if (area.pts.length >= 3) {
+          ctx.fillStyle = area.kind === 'water' ? '#0284c7' : '#2d5a34';
+          ctx.beginPath();
+          for (let j = 0; j < area.pts.length; j++) {
+            const p = toRadar(area.pts[j][0], area.pts[j][1]);
+            if (j === 0) ctx.moveTo(p.rx, p.ry);
+            else ctx.lineTo(p.rx, p.ry);
+          }
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+    } else if (!hasRealRoads) {
       // Draw procedural river channel
       ctx.fillStyle = '#0284c7';
       const rSouthTL = toRadar(RIVER_BOUNDS.southMinX, RIVER_BOUNDS.southMinZ);
@@ -377,6 +408,7 @@ export const Minimap: React.FC<MinimapProps> = ({
     mapRoads,
     mapDepotPos,
     mapPois,
+    mapAreas,
   ]);
 
   return (

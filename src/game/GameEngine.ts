@@ -371,16 +371,44 @@ export class GameEngine {
   private realCityActive = false;
   private realCityStatus: 'loading' | 'real' | 'fallback' = 'loading';
   private autopilotActive = false;
+  private debugHudEnabled = false;
   private realCityLoadTimer: number | null = null;
   private lastRoutePoints: [number, number][] = [];
+  private trimmedRoutePoints: [number, number][] = [];
+  private trimmedRouteLengthMeters = 0;
   private lastRouteKey = '';
   private lastRouteFromX = 0;
   private lastRouteFromZ = 0;
   private lastRouteLengthMeters = 0;
+  private lastSceneDrawCalls = 0;
+  private lastSceneTriangles = 0;
+  private bypassPostProcess = false;
+  private lowFpsStreak = 0;
+  private highFpsStreak = 0;
+  private autopilotStats = {
+    started: false,
+    startTime: 0,
+    streets: new Set<string>(),
+    collisions: 0,
+    stuckEvents: 0,
+    fpsSum: 0,
+    fpsSamples: 0,
+    fpsMin: 999,
+    lastPosX: 0,
+    lastPosZ: 0,
+    stuckTimer: 0,
+    recoverTimer: 0,
+    recoverSign: 1,
+    lastLogTimer: 0,
+    finished: false,
+    failed: false,
+    depotLoadCooldown: 0,
+  };
   private minimapCache: {
     roads: { x1: number; z1: number; x2: number; z2: number; width: number; isBridge?: boolean; surface?: string }[];
+    areas?: { kind: string; name: string; pts: [number, number][] }[];
     depotPos: { x: number; z: number } | null;
-    pois: { type: string; x: number; z: number }[];
+    pois: { type: string; name?: string; x: number; z: number }[];
   } | null = null;
 
   // Game Mode & Progression State
@@ -388,7 +416,7 @@ export class GameEngine {
   private money = 350;
   private xp = 0;
   private level = 1;
-  private gameTimeMinutes = 870; // 14:30 afternoon
+  private gameTimeMinutes = 540; // 09:00 morning (clear daylight)
   private dayCount = 1;
   private weather: WeatherType = 'ensolarado';
   private weatherTimer = 95;
@@ -577,12 +605,23 @@ export class GameEngine {
     this.callbacks = callbacks;
     this.audio = new AudioEngine();
     this.testAgents = new TestAgentsEngine(this);
+    const isPublicHost = (() => {
+      if (typeof window === 'undefined') return true;
+      const host = window.location.hostname || '';
+      return host.endsWith('.web.app') || host.endsWith('.firebaseapp.com');
+    })();
     this.autopilotActive = (() => {
-      if (typeof window === 'undefined') return false;
+      if (typeof window === 'undefined' || isPublicHost) return false;
       try {
-        const host = window.location.hostname || '';
-        if (host.endsWith('.web.app') || host.endsWith('.firebaseapp.com')) return false;
         return new URLSearchParams(window.location.search).get('autopilot') === '1';
+      } catch {
+        return false;
+      }
+    })();
+    this.debugHudEnabled = (() => {
+      if (typeof window === 'undefined' || isPublicHost) return false;
+      try {
+        return new URLSearchParams(window.location.search).get('debug') === '1';
       } catch {
         return false;
       }
@@ -611,8 +650,10 @@ export class GameEngine {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.12;
+    this.renderer.info.autoReset = false;
+    const maxDpr = Math.max(window.innerWidth, window.innerHeight) >= 960 ? 1.25 : 1.5;
     this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 0.7 : Math.min(window.devicePixelRatio, 2),
+      this.isSoftwareGl ? 0.7 : Math.min(window.devicePixelRatio || 1, maxDpr),
     );
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
@@ -739,7 +780,15 @@ export class GameEngine {
     // 10. Setup Cinematic Post-Processing Pipeline (GPU/Android only; software WebGL renders direct)
     if (!this.isSoftwareGl) {
       const composer = new EffectComposer(this.renderer);
-      composer.addPass(new RenderPass(this.scene, this.camera));
+      const renderPass = new RenderPass(this.scene, this.camera);
+      const origRenderPass = renderPass.render.bind(renderPass);
+      renderPass.render = (renderer, writeBuffer, readBuffer, deltaTime, maskActive) => {
+        renderer.info.reset();
+        origRenderPass(renderer, writeBuffer, readBuffer, deltaTime, maskActive);
+        this.lastSceneDrawCalls = renderer.info.render.calls;
+        this.lastSceneTriangles = renderer.info.render.triangles;
+      };
+      composer.addPass(renderPass);
 
       // Half-resolution bloom keeps Android FPS high while making headlights, lamps & signs glow
       const bloom = new UnrealBloomPass(
@@ -775,7 +824,10 @@ export class GameEngine {
     if (this.composer) {
       this.composer.render();
     } else {
+      this.renderer.info.reset();
       this.renderer.render(this.scene, this.camera);
+      this.lastSceneDrawCalls = this.renderer.info.render.calls;
+      this.lastSceneTriangles = this.renderer.info.render.triangles;
     }
     this.pushHudSnapshot();
     this.tick();
@@ -837,7 +889,7 @@ export class GameEngine {
   ): { points: [number, number][]; lengthMeters: number } {
     const key = `${Math.round(toX)},${Math.round(toZ)},${this.realCityActive ? 'r' : 'p'}`;
     const moved = Math.hypot(fromX - this.lastRouteFromX, fromZ - this.lastRouteFromZ);
-    if (!forceRefresh && key === this.lastRouteKey && moved < 5.5 && this.lastRoutePoints.length >= 2) {
+    if (!forceRefresh && key === this.lastRouteKey && moved < 8.0 && this.lastRoutePoints.length >= 2) {
       return { points: this.lastRoutePoints, lengthMeters: this.lastRouteLengthMeters };
     }
 
@@ -854,6 +906,109 @@ export class GameEngine {
     this.lastRoutePoints = result.points;
     this.lastRouteLengthMeters = result.lengthMeters;
     return result;
+  }
+
+  /**
+   * Projects player onto active route polyline and keeps ONLY points strictly ahead
+   * so the 3D GPS ribbon never draws behind the vehicle or folds in a V shape.
+   */
+  private trimRouteForward(
+    points: [number, number][],
+    px: number,
+    pz: number,
+    yaw: number,
+  ): { points: [number, number][]; lengthMeters: number; offRouteDist: number } {
+    if (points.length < 2) {
+      return { points: [], lengthMeters: 0, offRouteDist: 0 };
+    }
+    const fx = Math.sin(yaw);
+    const fz = Math.cos(yaw);
+
+    let bestSeg = 0;
+    let bestT = 0;
+    let bestPt: [number, number] = points[0];
+    let bestScore = Infinity;
+    let bestDist = Infinity;
+
+    for (let i = 0; i < points.length - 1; i++) {
+      const a = points[i];
+      const b = points[i + 1];
+      const dx = b[0] - a[0];
+      const dz = b[1] - a[1];
+      const lenSq = dx * dx + dz * dz;
+      const t = lenSq < 1e-6 ? 0 : THREE.MathUtils.clamp(((px - a[0]) * dx + (pz - a[1]) * dz) / lenSq, 0, 1);
+      const cx = a[0] + dx * t;
+      const cz = a[1] + dz * t;
+      const d = Math.hypot(px - cx, pz - cz);
+      const segLen = Math.sqrt(lenSq);
+      const dirAlign = segLen > 1e-4 ? (dx * fx + dz * fz) / segLen : 0;
+      const score = d + (dirAlign < -0.55 ? 6.0 : 0);
+      if (score < bestScore) {
+        bestScore = score;
+        bestDist = d;
+        bestSeg = i;
+        bestT = t;
+        bestPt = [cx, cz];
+      }
+    }
+
+    // Build forward tail starting from bestPt
+    const tail: [number, number][] = [bestPt];
+    for (let i = bestSeg + 1; i < points.length; i++) {
+      const p = points[i];
+      const prev = tail[tail.length - 1];
+      if (Math.hypot(p[0] - prev[0], p[1] - prev[1]) >= 0.6 || i === points.length - 1) {
+        tail.push(p);
+      }
+    }
+    // If bestT already hit the very end of the route
+    if (tail.length < 2) {
+      const last = points[points.length - 1];
+      return {
+        points: [[px, pz], last],
+        lengthMeters: Math.hypot(last[0] - px, last[1] - pz),
+        offRouteDist: bestDist,
+      };
+    }
+
+    // Advance ribbon start ~2.0m ahead along the route so it never renders behind the bumper
+    let advance = Math.min(2.2, bestDist < 12 ? 2.0 : 0.0);
+    // Don't trim away the entire final stretch
+    let remainingTotal = 0;
+    for (let i = 0; i < tail.length - 1; i++) {
+      remainingTotal += Math.hypot(tail[i + 1][0] - tail[i][0], tail[i + 1][1] - tail[i][1]);
+    }
+    if (remainingTotal <= 6.5) advance = 0;
+
+    let out: [number, number][] = [];
+    if (advance > 0.1) {
+      let acc = 0;
+      for (let i = 0; i < tail.length - 1; i++) {
+        const a = tail[i];
+        const b = tail[i + 1];
+        const segL = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        if (acc + segL >= advance) {
+          const frac = segL > 1e-4 ? (advance - acc) / segL : 0;
+          const startPt: [number, number] = [a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac];
+          out = [startPt, ...tail.slice(i + 1)];
+          break;
+        }
+        acc += segL;
+      }
+    }
+    if (out.length < 2) {
+      out = tail;
+    }
+
+    // Compute exact remaining meters along trimmed polyline
+    let len = bestDist > 1.5 ? bestDist * 0.5 : 0;
+    for (let i = 0; i < out.length - 1; i++) {
+      len += Math.hypot(out[i + 1][0] - out[i][0], out[i + 1][1] - out[i][1]);
+    }
+
+    // If vehicle jumped back before bestT on a tiny segment, ensure bestT didn't cause issues
+    void bestT;
+    return { points: out, lengthMeters: len, offRouteDist: bestDist };
   }
 
   private scheduleRealCityLoad(): void {
@@ -886,6 +1041,15 @@ export class GameEngine {
       this.realCityActive = true;
       this.realCityStatus = 'real';
       this.world.setProceduralCityVisible(false);
+      this.world.setPlanarReflection(false, 256);
+      // Tighten shadow frustum around player & match fog to spatial chunk culling distance (250m)
+      const sd = 48;
+      this.sunLight.shadow.camera.left = -sd;
+      this.sunLight.shadow.camera.right = sd;
+      this.sunLight.shadow.camera.top = sd;
+      this.sunLight.shadow.camera.bottom = -sd;
+      this.sunLight.shadow.camera.updateProjectionMatrix();
+      this.scene.fog = new THREE.Fog(0xbfd8f5, 160, 265);
       if (!this.scene.children.includes(mgr.builtScene.rootGroup)) {
         this.scene.add(mgr.builtScene.rootGroup);
       }
@@ -928,15 +1092,27 @@ export class GameEngine {
           vState.y = 0.06;
           vState.yaw = spawn.yaw;
         } else {
-          // Space spare vehicles neatly along the road heading behind depot
-          const backDist = 5.5 + idx * 4.8;
-          const rawX = spawn.x - Math.sin(spawn.yaw) * backDist;
-          const rawZ = spawn.z - Math.cos(spawn.yaw) * backDist;
+          // Keep spare vehicles well clear of spawn & chase camera (>= 28m away along connected road)
+          const parkDist = 34 + idx * 14;
+          const lateralSign = idx % 2 === 0 ? 1 : -1;
+          const rawX = spawn.x + Math.sin(spawn.yaw) * parkDist + Math.cos(spawn.yaw) * lateralSign * 12;
+          const rawZ = spawn.z + Math.cos(spawn.yaw) * parkDist - Math.sin(spawn.yaw) * lateralSign * 12;
           const snapped = mgr.snapToNearestRoad(rawX, rawZ);
-          vState.x = snapped ? snapped.x : spawn.x;
-          vState.z = snapped ? snapped.z : spawn.z;
-          vState.y = 0.06;
-          vState.yaw = snapped ? snapped.yaw : spawn.yaw;
+          const distFromSpawn = snapped ? Math.hypot(snapped.x - spawn.x, snapped.z - spawn.z) : 0;
+          if (snapped && distFromSpawn >= 22) {
+            vState.x = snapped.x;
+            vState.z = snapped.z;
+            vState.y = 0.06;
+            vState.yaw = snapped.yaw;
+          } else {
+            const sideX = spawn.x + Math.cos(spawn.yaw) * (24 + idx * 10) * lateralSign;
+            const sideZ = spawn.z - Math.sin(spawn.yaw) * (24 + idx * 10) * lateralSign;
+            const snappedSide = mgr.snapToNearestRoad(sideX, sideZ);
+            vState.x = snappedSide ? snappedSide.x : sideX;
+            vState.z = snappedSide ? snappedSide.z : sideZ;
+            vState.y = 0.06;
+            vState.yaw = snappedSide ? snappedSide.yaw : spawn.yaw;
+          }
         }
       });
       this.syncVehicleVisuals();
@@ -1413,7 +1589,13 @@ export class GameEngine {
       if (typeof data.money === 'number') this.money = data.money;
       if (typeof data.xp === 'number') this.xp = data.xp;
       if (typeof data.level === 'number') this.level = data.level;
-      if (typeof data.gameTimeMinutes === 'number') this.gameTimeMinutes = data.gameTimeMinutes;
+      if (typeof data.gameTimeMinutes === 'number') {
+        // Prevent resuming into dark night when starting a session (keeps saved progression untouched)
+        this.gameTimeMinutes =
+          data.gameTimeMinutes < 360 || data.gameTimeMinutes >= 1140
+            ? 540
+            : data.gameTimeMinutes;
+      }
       if (typeof data.dayCount === 'number') this.dayCount = data.dayCount;
       if (data.weather && (data.weather === 'ensolarado' || data.weather === 'nublado' || data.weather === 'chuva')) {
         this.weather = data.weather;
@@ -1740,7 +1922,7 @@ export class GameEngine {
     this.money = 350;
     this.xp = 0;
     this.level = 1;
-    this.gameTimeMinutes = 870;
+    this.gameTimeMinutes = 540;
     this.dayCount = 1;
     this.weather = 'ensolarado';
     this.activeEvent = 'none';
@@ -2347,6 +2529,25 @@ export class GameEngine {
 
   public triggerInteract(): void {
     this.audio.unlock();
+    // Direct delivery guard: clicking "Entregar" inside delivery zone ALWAYS delivers, never dismounts!
+    if (
+      this.activeOrder &&
+      this.deliveryPhase === 'TO_CUSTOMER' &&
+      Math.hypot(this.playerX - this.activeOrder.targetX, this.playerZ - this.activeOrder.targetZ) < 12.0
+    ) {
+      const vState = this.ownedVehicles[this.activeVehicleId];
+      const totalCyl = vState.loadedCylinders + (this.carryingOnFoot ? 1 : 0);
+      if (totalCyl >= this.activeOrder.cylindersRequired) {
+        this.wasInVehicleBeforeAnim = this.inVehicle;
+        this.inVehicle = false;
+        this.speedMs = 0;
+        this.deliveryPhase = 'UNLOADING_ANIM';
+        this.animTimer = 0;
+        this.audio.playCylinderClank();
+        this.pushHudSnapshot();
+        return;
+      }
+    }
     this.justPressedKeys.add('KeyE');
   }
 
@@ -2536,6 +2737,49 @@ export class GameEngine {
             isNarrowAlley: false,
           });
         }
+        // Keep nearby deliveries (<= 350m) prioritized so starter & autopilot routes stay crisp and playable
+        if (this.autopilotActive || !orders.some((o) => o.distanceMeters <= 350)) {
+          const nearbyCandidates = realCustomers
+            .map((h) => ({
+              h,
+              d: Math.hypot(h.dropX - this.playerX, h.dropZ - this.playerZ),
+            }))
+            .filter((c) => c.d >= 60 && c.d <= 330)
+            .sort((a, b) => a.d - b.d);
+          if (nearbyCandidates.length > 0 && orders.length > 0) {
+            const pick = nearbyCandidates[Math.floor(Math.random() * Math.min(5, nearbyCandidates.length))].h;
+            const route = this.realCityManager.findGpsRoutePointsWithLength(
+              this.playerX,
+              this.playerZ,
+              pick.dropX,
+              pick.dropZ,
+            );
+            const distMeters = Math.max(40, Math.round(route.lengthMeters || Math.hypot(pick.dropX - this.playerX, pick.dropZ - this.playerZ)));
+            if (distMeters <= 420) {
+              const lvMult = PROGRESSION_LEVELS[this.level - 1].rewardMultiplier;
+              const rainBonus = this.weather === 'chuva' ? 1.35 : 1.0;
+              const timeLimitSec = Math.round(Math.max(70, (distMeters / 8.5 + 52) * 1.15));
+              orders[0] = {
+                ...orders[0],
+                clientName: pick.clientName,
+                address: pick.address,
+                district: pick.district || 'centro',
+                missionType: 'padrao',
+                missionLabel: missionLabels.padrao,
+                cylindersRequired: 1,
+                productLabel: '1x Botijão P13 (13kg)',
+                reward: Math.round((42 + Math.round(distMeters * 0.14)) * rainBonus * lvMult),
+                xpReward: Math.round(67 + distMeters * 0.08),
+                timeLimitSec,
+                timeRemainingSec: timeLimitSec,
+                targetX: pick.dropX,
+                targetZ: pick.dropZ,
+                distanceMeters: distMeters,
+              };
+            }
+          }
+        }
+        orders.sort((a, b) => a.distanceMeters - b.distanceMeters);
         return orders;
       }
     }
@@ -3215,10 +3459,13 @@ export class GameEngine {
       }
     }
 
-    if (this.composer) {
+    if (this.composer && !this.bypassPostProcess) {
       this.composer.render();
     } else {
+      this.renderer.info.reset();
       this.renderer.render(this.scene, this.camera);
+      this.lastSceneDrawCalls = this.renderer.info.render.calls;
+      this.lastSceneTriangles = this.renderer.info.render.triangles;
     }
     this.justPressedKeys.clear();
 
@@ -3230,6 +3477,30 @@ export class GameEngine {
       this.currentFps = Math.round(1 / Math.max(0.004, avgDt));
       this.frameTimeSum = 0;
       this.frameTimeCount = 0;
+
+      // Auto-bypass EffectComposer/bloom whenever FPS stays < 25 (huge GPU/draw-call win for all players!)
+      if (!this.isSoftwareGl && this.composer) {
+        if (!this.bypassPostProcess && this.currentFps > 0 && this.currentFps < 25) {
+          this.lowFpsStreak++;
+          this.highFpsStreak = 0;
+          if (this.lowFpsStreak >= 2 || this.currentFps < 19) {
+            this.bypassPostProcess = true;
+            this.lowFpsStreak = 0;
+            console.log(`[Perf] Post-processing/Bloom desligado automaticamente (FPS=${this.currentFps}).`);
+          }
+        } else if (this.bypassPostProcess && this.currentFps > 42) {
+          this.highFpsStreak++;
+          this.lowFpsStreak = 0;
+          if (this.highFpsStreak >= 3) {
+            this.bypassPostProcess = false;
+            this.highFpsStreak = 0;
+            console.log(`[Perf] Post-processing/Bloom reativado (FPS=${this.currentFps}).`);
+          }
+        } else {
+          this.lowFpsStreak = 0;
+          this.highFpsStreak = 0;
+        }
+      }
 
       if (
         !this.isSoftwareGl &&
@@ -3246,8 +3517,9 @@ export class GameEngine {
             this.autoTier = 'low';
             this.applyGraphicsSettings(false);
           }
+          const capDpr = Math.max(window.innerWidth, window.innerHeight) >= 960 ? 1.25 : 1.5;
           this.renderer.setPixelRatio(
-            Math.min(window.devicePixelRatio, 0.9 + this.adaptiveQualityScale * 0.6),
+            Math.min(window.devicePixelRatio || 1, capDpr, 0.9 + this.adaptiveQualityScale * 0.6),
           );
           this.lastQualityAdjustTime = now;
         } else if (this.currentFps > 52) {
@@ -3260,8 +3532,9 @@ export class GameEngine {
             this.autoTier = 'high';
             this.applyGraphicsSettings(false);
           }
+          const capDpr = Math.max(window.innerWidth, window.innerHeight) >= 960 ? 1.25 : 1.5;
           this.renderer.setPixelRatio(
-            Math.min(window.devicePixelRatio, 1.0 + this.adaptiveQualityScale * 0.75),
+            Math.min(window.devicePixelRatio || 1, capDpr, 1.0 + this.adaptiveQualityScale * 0.5),
           );
           this.lastQualityAdjustTime = now;
         }
@@ -3299,22 +3572,26 @@ export class GameEngine {
     // Pose rider seated on vehicle
     this.poseCharacterInVehicle(vInst, idleSteer, dt || 0.016);
 
-    // Road-aligned showcase camera (clamped against buildings so never inside a wall)
-    const sway = Math.sin(this.titleOrbitAngle) * 0.28;
-    const camYaw = vState.yaw + Math.PI + 0.42 + sway;
+    // Road-aligned showcase camera looking cleanly down the unobstructed forward road axis
+    const sway = Math.sin(this.titleOrbitAngle) * 0.14;
+    const camYaw = vState.yaw + Math.PI + (this.realCityActive ? sway : 0.42 + sway);
+    const camDist = this.realCityActive ? 8.2 : 9.5;
     _camDesired.set(
-      vState.x + Math.sin(camYaw) * 9.5,
-      gy + 3.8,
-      vState.z + Math.cos(camYaw) * 9.5,
+      vState.x + Math.sin(camYaw) * camDist,
+      gy + (this.realCityActive ? 3.2 : 3.8),
+      vState.z + Math.cos(camYaw) * camDist,
     );
     this.clampCameraToWorld(vState.x, gy + 1.5, vState.z, _camDesired);
     this.camera.position.copy(_camDesired);
     this.camera.lookAt(
-      vState.x + Math.sin(vState.yaw) * 2.2,
+      vState.x + Math.sin(vState.yaw) * (this.realCityActive ? 8.0 : 2.2),
       gy + 1.35,
-      vState.z + Math.cos(vState.yaw) * 2.2,
+      vState.z + Math.cos(vState.yaw) * (this.realCityActive ? 8.0 : 2.2),
     );
 
+    if (this.realCityActive) {
+      this.realCityManager?.builtScene?.updateCulling?.(vState.x, vState.z, 250, 52);
+    }
     this.processPendingKitSwaps(6);
     this.updateKitDistanceLod(dt);
     this.updateTraffic(dt);
@@ -3407,6 +3684,9 @@ export class GameEngine {
                 : 'idle';
       this.playCourierClip(desiredClip);
       this.courierMixer.update(dt);
+    }
+    if (this.realCityActive) {
+      this.realCityManager?.builtScene?.updateCulling?.(this.playerX, this.playerZ, 250, 52);
     }
     this.processPendingKitSwaps(6);
     this.updateKitDistanceLod(dt);
@@ -3599,51 +3879,148 @@ export class GameEngine {
 
     // Preview-only QA autopilot (?autopilot=1, strictly disabled on *.web.app / *.firebaseapp.com)
     const manualInput = forwardInput !== 0 || Math.abs(steerInput) > 0.05 || handbrake;
-    if (
-      this.autopilotActive &&
-      !manualInput &&
-      this.mode === 'PLAYING' &&
-      this.lastRoutePoints.length >= 2 &&
-      (this.activeOrder || this.customWaypoint)
-    ) {
-      const targetPt = this.lastRoutePoints[this.lastRoutePoints.length - 1];
-      const distGoal = Math.hypot(targetPt[0] - vState.x, targetPt[1] - vState.z);
-      if (distGoal <= 5.5) {
+    if (this.autopilotActive && !manualInput && this.mode === 'PLAYING') {
+      const st = this.autopilotStats;
+      if (!st.started) {
+        st.started = true;
+        st.startTime = performance.now() / 1000;
+        st.lastPosX = vState.x;
+        st.lastPosZ = vState.z;
+        console.log('[Autopilot] Iniciado em', this.getActiveStreetName(vState.x, vState.z));
+      }
+
+      if (st.depotLoadCooldown > 0) st.depotLoadCooldown -= dt;
+
+      if (!this.activeOrder && this.availableOrders.length > 0 && !st.finished && !st.failed) {
+        const shortOrd = this.availableOrders.find((o) => o.distanceMeters <= 350) ?? this.availableOrders[0];
+        this.acceptOrder(shortOrd.id, true);
+        console.log(`[Autopilot] Pedido aceito automaticamente (${shortOrd.distanceMeters}m):`, shortOrd.address);
+      }
+
+      if (this.deliveryPhase === 'TO_DEPOT' && st.depotLoadCooldown <= 0 && !st.failed) {
+        const dp = this.getActiveDepotMarkerPos();
+        if (Math.hypot(dp.x - vState.x, dp.z - vState.z) <= 8.0) {
+          this.triggerInteract();
+          st.depotLoadCooldown = 1.5;
+          console.log('[Autopilot] Carregando no depósito.');
+        }
+      }
+
+      const curStreet = this.getActiveStreetName(vState.x, vState.z);
+      if (curStreet) st.streets.add(curStreet);
+      if (this.currentFps > 1 && this.currentFps < 240) {
+        st.fpsSum += this.currentFps;
+        st.fpsSamples++;
+        if (this.currentFps < st.fpsMin) st.fpsMin = this.currentFps;
+      }
+
+      // Hard safety check: if vehicle ever penetrates a real building polygon, STOP immediately and fail loudly
+      const insideBuilding =
+        this.realCityActive &&
+        Boolean(this.realCityManager?.getCollisionSystem?.()?.checkCircle?.(vState.x, vState.z, 0.3));
+      if (!st.failed && insideBuilding) {
+        st.failed = true;
+        this.speedMs = 0;
+        const avgFps = st.fpsSamples > 0 ? Math.round(st.fpsSum / st.fpsSamples) : this.currentFps;
+        console.error(
+          `[Autopilot] FALHA: veículo dentro de prédio em (${vState.x.toFixed(1)}, ${vState.z.toFixed(1)}) rua="${curStreet}" | streets=[${Array.from(st.streets).join(', ')}] collisions=${st.collisions} avgFps=${avgFps} minFps=${st.fpsMin === 999 ? avgFps : st.fpsMin}`,
+        );
+      }
+
+      if (st.failed) {
         forwardInput = 0;
         steerInput = 0;
         handbrake = true;
+        this.speedMs = 0;
       } else {
-        // Find closest vertex along route polyline, then look ahead ~9.5m
-        let bestIdx = 0;
-        let bestD = Infinity;
-        for (let i = 0; i < this.lastRoutePoints.length; i++) {
-          const d = Math.hypot(this.lastRoutePoints[i][0] - vState.x, this.lastRoutePoints[i][1] - vState.z);
-          if (d < bestD) {
-            bestD = d;
-            bestIdx = i;
-          }
+        st.lastLogTimer += dt;
+        if (st.lastLogTimer >= 5.0) {
+          st.lastLogTimer = 0;
+          const avgFps = st.fpsSamples > 0 ? Math.round(st.fpsSum / st.fpsSamples) : this.currentFps;
+          console.log(
+            `[Autopilot] streets=${st.streets.size} collisions=${st.collisions} stuck=${st.stuckEvents} avgFps=${avgFps} minFps=${st.fpsMin === 999 ? avgFps : st.fpsMin} rem=${Math.round(this.trimmedRouteLengthMeters)}m street="${curStreet}"`,
+          );
         }
-        let lookPt = this.lastRoutePoints[Math.min(this.lastRoutePoints.length - 1, bestIdx + 1)];
-        let accum = 0;
-        for (let i = bestIdx; i < this.lastRoutePoints.length - 1; i++) {
-          const a = this.lastRoutePoints[i];
-          const b = this.lastRoutePoints[i + 1];
-          accum += Math.hypot(b[0] - a[0], b[1] - a[1]);
-          lookPt = b;
-          if (accum >= 9.5) break;
-        }
-        const desiredYaw = Math.atan2(lookPt[0] - vState.x, lookPt[1] - vState.z);
-        let diff = desiredYaw - vState.yaw;
-        while (diff > Math.PI) diff -= Math.PI * 2;
-        while (diff < -Math.PI) diff += Math.PI * 2;
 
-        steerInput = THREE.MathUtils.clamp(diff * 1.45, -1, 1);
-        const turnFactor = Math.abs(diff) > 0.75 ? 0.42 : Math.abs(diff) > 0.35 ? 0.72 : 1.0;
-        const targetSpeedMs = (26 / 3.6) * turnFactor * (distGoal < 14 ? 0.65 : 1.0);
-        if (this.speedMs < targetSpeedMs - 0.35) {
-          forwardInput = 1;
-        } else if (this.speedMs > targetSpeedMs + 0.8) {
-          forwardInput = -0.6;
+        const routeToFollow = this.trimmedRoutePoints.length >= 2 ? this.trimmedRoutePoints : this.lastRoutePoints;
+        if (routeToFollow.length >= 2 && (this.activeOrder || this.customWaypoint)) {
+          const targetPt = routeToFollow[routeToFollow.length - 1];
+          const distGoal = Math.hypot(targetPt[0] - vState.x, targetPt[1] - vState.z);
+
+          // Stuck watchdog (> 3s within 1.2m while not arrived)
+          if (distGoal > 6.5 && st.recoverTimer <= 0) {
+            if (Math.hypot(vState.x - st.lastPosX, vState.z - st.lastPosZ) < 1.2) {
+              st.stuckTimer += dt;
+              if (st.stuckTimer >= 3.0) {
+                st.stuckTimer = 0;
+                st.stuckEvents++;
+                if (st.stuckEvents >= 2) {
+                  st.failed = true;
+                  this.speedMs = 0;
+                  forwardInput = 0;
+                  steerInput = 0;
+                  handbrake = true;
+                  const avgFps = st.fpsSamples > 0 ? Math.round(st.fpsSum / st.fpsSamples) : this.currentFps;
+                  console.error(
+                    `[Autopilot] FALHA: travado após ${st.stuckEvents} tentativas em (${vState.x.toFixed(1)}, ${vState.z.toFixed(1)}) rua="${curStreet}" | streets=[${Array.from(st.streets).join(', ')}] collisions=${st.collisions} avgFps=${avgFps} minFps=${st.fpsMin === 999 ? avgFps : st.fpsMin}`,
+                  );
+                } else {
+                  st.recoverTimer = 1.65;
+                  st.recoverSign = st.stuckEvents % 2 === 0 ? 1 : -1;
+                  this.lastRouteKey = '';
+                  console.warn(`[Autopilot] STUCK #${st.stuckEvents} em "${curStreet}" — dando ré e replanejando.`);
+                }
+              }
+            } else {
+              st.stuckTimer = 0;
+              st.lastPosX = vState.x;
+              st.lastPosZ = vState.z;
+            }
+          }
+
+          if (!st.failed) {
+            if (st.recoverTimer > 0) {
+              st.recoverTimer -= dt;
+              forwardInput = -1;
+              steerInput = st.recoverSign * 0.9;
+            } else if (distGoal <= 6.5) {
+              forwardInput = 0;
+              steerInput = 0;
+              handbrake = true;
+              this.speedMs = 0;
+              if (!st.finished && this.deliveryPhase === 'TO_CUSTOMER' && this.activeOrder) {
+                const totalCyl = vState.loadedCylinders + (this.carryingOnFoot ? 1 : 0);
+                if (totalCyl >= this.activeOrder.cylindersRequired) {
+                  console.log(`[Autopilot] Chegou em "${curStreet}" (${distGoal.toFixed(1)}m) — concluindo entrega automaticamente.`);
+                  this.triggerInteract();
+                }
+              }
+            } else {
+              // Look ahead ~9.5m along forward-trimmed route polyline
+              let lookPt = routeToFollow[Math.min(routeToFollow.length - 1, 1)];
+              let accum = 0;
+              for (let i = 0; i < routeToFollow.length - 1; i++) {
+                const a = routeToFollow[i];
+                const b = routeToFollow[i + 1];
+                accum += Math.hypot(b[0] - a[0], b[1] - a[1]);
+                lookPt = b;
+                if (accum >= 9.5) break;
+              }
+              const desiredYaw = Math.atan2(lookPt[0] - vState.x, lookPt[1] - vState.z);
+              let diff = desiredYaw - vState.yaw;
+              while (diff > Math.PI) diff -= Math.PI * 2;
+              while (diff < -Math.PI) diff += Math.PI * 2;
+
+              steerInput = THREE.MathUtils.clamp(diff * 1.45, -1, 1);
+              const turnFactor = Math.abs(diff) > 0.75 ? 0.42 : Math.abs(diff) > 0.35 ? 0.72 : 1.0;
+              const targetSpeedMs = (26 / 3.6) * turnFactor * (distGoal < 14 ? 0.65 : 1.0);
+              if (this.speedMs < targetSpeedMs - 0.35) {
+                forwardInput = 1;
+              } else if (this.speedMs > targetSpeedMs + 0.8) {
+                forwardInput = -0.6;
+              }
+            }
+          }
         }
       }
     }
@@ -3709,8 +4086,10 @@ export class GameEngine {
     // Continuous substepped collision detection (Jolt Physics equiv.) prevents tunneling at high speed
     const halfHullLen = spec.isMoto ? 0.55 : spec.length * 0.34;
     const hullRadius = spec.isMoto ? 0.44 : spec.width * 0.48;
+    const prevX = vState.x;
+    const prevZ = vState.z;
     const stepDist = Math.hypot(vx * dt, vz * dt);
-    const substeps = stepDist > 0.55 ? Math.min(4, Math.ceil(stepDist / 0.42)) : 1;
+    const substeps = Math.max(1, Math.min(12, Math.ceil(stepDist / 0.28)));
     let curX = vState.x;
     let curZ = vState.z;
     let resolved = {
@@ -3743,6 +4122,17 @@ export class GameEngine {
       resolved = res;
     }
 
+    // Hard post-step invariant: never allow the vehicle to end a frame inside a real building polygon
+    if (
+      this.realCityActive &&
+      this.realCityManager?.getCollisionSystem?.()?.checkCircle?.(resolved.x, resolved.z, hullRadius * 0.72)
+    ) {
+      resolved.x = prevX;
+      resolved.z = prevZ;
+      resolved.hit = true;
+      this.speedMs = 0;
+    }
+
     // Dynamic pushable street props (cones, wooden crates, spare P13 LPG cylinders)
     this.world.dynamicProps.applyBodyImpulse(
       curX,
@@ -3769,17 +4159,26 @@ export class GameEngine {
       const impactKmh = Math.abs(vn) * 3.6;
 
       // Only damp/project when actually pushing INTO the wall (vn < 0).
-      // Pressing reverse (S) or moving away (vn >= 0) always escapes freely without losing speed!
+      // Head-on impact stops immediately so vehicles never grind or tunnel into facades.
       if (vn < 0) {
-        const restitution = impactKmh > 32 ? 0.18 : 0.06;
-        const newVx = vx - (1 + restitution) * vn * resolved.nx;
-        const newVz = vz - (1 + restitution) * vn * resolved.nz;
+        const localForward = -(resolved.nx * fx + resolved.nz * fz);
+        if (localForward > 0.45 && this.speedMs > 0) {
+          this.speedMs = 0;
+        } else {
+          const restitution = impactKmh > 32 ? 0.18 : 0.06;
+          const newVx = vx - (1 + restitution) * vn * resolved.nx;
+          const newVz = vz - (1 + restitution) * vn * resolved.nz;
 
-        const projectedForward = (newVx * fx + newVz * fz) * 0.88;
-        this.speedMs = projectedForward;
+          const projectedForward = (newVx * fx + newVz * fz) * 0.85;
+          this.speedMs = projectedForward;
+        }
 
         const cross = fx * resolved.nz - fz * resolved.nx;
         vState.yaw += cross * Math.min(0.06, Math.abs(vn) * 0.008);
+      }
+
+      if (this.autopilotActive && impactKmh > 6) {
+        this.autopilotStats.collisions++;
       }
 
       if (impactKmh > 18) {
@@ -4783,7 +5182,7 @@ export class GameEngine {
       // Two-stage squat-and-hoist loading choreography onto vehicle rack
       const sideX = vState.x + Math.sin(vState.yaw + Math.PI / 2) * 1.15;
       const sideZ = vState.z + Math.cos(vState.yaw + Math.PI / 2) * 1.15;
-      const gy = groundHeightAt(sideX, sideZ);
+      const gy = this.surfaceY(sideX, sideZ);
       this.playerChar.root.position.set(sideX, gy, sideZ);
       this.playerChar.root.lookAt(vState.x, gy, vState.z);
       this.playerChar.carriedCylinder.visible = true;
@@ -4873,7 +5272,7 @@ export class GameEngine {
       const t = Math.min(1, this.animTimer / 0.92);
       const px = THREE.MathUtils.lerp(vState.x, gateX, t);
       const pz = THREE.MathUtils.lerp(vState.z, gateZ, t);
-      this.playerChar.root.position.set(px, groundHeightAt(px, pz), pz);
+      this.playerChar.root.position.set(px, this.surfaceY(px, pz), pz);
       this.playerChar.root.lookAt(gateX, gy, gateZ);
       this.playerChar.carriedCylinder.visible = true;
       this.playerChar.carriedCylinder.position.set(0, 0.12, 0.36);
@@ -4905,7 +5304,7 @@ export class GameEngine {
         this.customerNpc.propCard.visible = false;
         const startX = house ? house.houseX : gateX;
         const startZ = house ? house.houseZ : gateZ;
-        this.customerNpc.root.position.set(startX, groundHeightAt(startX, startZ), startZ);
+        this.customerNpc.root.position.set(startX, this.surfaceY(startX, startZ), startZ);
         this.playCustomerClip('walk', 0.08, 1.05);
       }
     } else if (this.deliveryPhase === 'RINGING_ANIM') {
@@ -4938,7 +5337,7 @@ export class GameEngine {
       const startZ = house ? house.houseZ : gateZ;
       const npcX = THREE.MathUtils.lerp(startX, gateX, smooth * 0.78);
       const npcZ = THREE.MathUtils.lerp(startZ, gateZ, smooth * 0.78);
-      this.customerNpc.root.position.set(npcX, groundHeightAt(npcX, npcZ), npcZ);
+      this.customerNpc.root.position.set(npcX, this.surfaceY(npcX, npcZ), npcZ);
       this.customerNpc.root.lookAt(this.playerChar.root.position.x, gy, this.playerChar.root.position.z);
 
       if (this.customerMixer) {
@@ -5159,15 +5558,16 @@ export class GameEngine {
     const routeId = this.getRouteIdForOrder(ord);
     let route = this.leaderboard.routes[routeId];
     if (!route) {
+      const propGold = Math.max(35, Math.round(ord.distanceMeters / 8 + 30));
       route = {
         routeId,
-        routeName: `Rota ${ord.districtName}`,
-        fromDistrict: 'Centro',
+        routeName: ord.address || `Rota ${ord.districtName}`,
+        fromDistrict: this.realCityActive ? 'Vista Alegre' : 'Centro',
         toDistrict: ord.districtName,
-        targetTimeSec: 80,
-        goldTimeSec: 55,
-        silverTimeSec: 70,
-        bronzeTimeSec: 90,
+        targetTimeSec: Math.round(propGold * 1.15),
+        goldTimeSec: propGold,
+        silverTimeSec: Math.round(propGold * 1.28),
+        bronzeTimeSec: Math.round(propGold * 1.6),
         bestTimeSec: null,
         bestSpeedKmh: 0,
         bestEarnings: 0,
@@ -5296,6 +5696,16 @@ export class GameEngine {
     this.playerX = vState.x;
     this.playerZ = vState.z;
 
+    if (this.autopilotActive && !this.autopilotStats.finished) {
+      const st = this.autopilotStats;
+      st.finished = true;
+      const elapsed = (performance.now() / 1000 - st.startTime).toFixed(1);
+      const avgFps = st.fpsSamples > 0 ? Math.round(st.fpsSum / st.fpsSamples) : this.currentFps;
+      console.log(
+        `[Autopilot] ENTREGA OK em ${elapsed}s | streets=${st.streets.size} [${Array.from(st.streets).join(', ')}] collisions=${st.collisions} stuck=${st.stuckEvents} avgFps=${avgFps} minFps=${st.fpsMin === 999 ? avgFps : st.fpsMin}`,
+      );
+    }
+
     this.refreshAvailableOrders();
     this.saveToStorage();
     this.pushHudSnapshot();
@@ -5383,8 +5793,8 @@ export class GameEngine {
   }
 
   private updateDayNightAndWeather(dt: number): void {
-    // Advance game clock (~5 game minutes per real second)
-    this.gameTimeMinutes += dt * 5.0;
+    // Advance game clock realistically (~27 game minutes per real minute)
+    this.gameTimeMinutes += dt * 0.45;
     if (this.gameTimeMinutes >= 1440) {
       this.gameTimeMinutes -= 1440;
       this.dayCount++;
@@ -5571,12 +5981,22 @@ export class GameEngine {
       }
     }
 
+    const isRealAsphalt = this.realCityActive
+      ? (x: number, z: number): boolean => {
+          const rg = this.realCityManager?.roadGraph;
+          if (!rg?.projectToNearestSegment) return false;
+          const proj = rg.projectToNearestSegment(x, z, false);
+          return Boolean(proj && proj.dist <= (proj.seg?.width ?? 6) * 0.48);
+        }
+      : undefined;
     this.world.updateWeatherVisuals(
       this.weather === 'chuva',
       nightFactor,
       dt,
       this.camera.position,
       this.currentSmog,
+      !this.bypassPostProcess,
+      isRealAsphalt,
     );
   }
 
@@ -6220,13 +6640,26 @@ export class GameEngine {
           this.activeOrder.targetX,
           this.activeOrder.targetZ,
         );
+        let trimmed = this.trimRouteForward(route.points, this.playerX, this.playerZ, this.playerYaw);
+        if (trimmed.offRouteDist > 26 && route.points.length >= 2) {
+          const fresh = this.computeRoute(
+            this.playerX,
+            this.playerZ,
+            this.activeOrder.targetX,
+            this.activeOrder.targetZ,
+            true,
+          );
+          trimmed = this.trimRouteForward(fresh.points, this.playerX, this.playerZ, this.playerYaw);
+        }
+        this.trimmedRoutePoints = trimmed.points;
+        this.trimmedRouteLengthMeters = trimmed.lengthMeters;
         this.world.updateGpsRoute(
           this.playerX,
           this.playerZ,
           this.activeOrder.targetX,
           this.activeOrder.targetZ,
           true,
-          route.points,
+          trimmed.points,
           this.realCityActive,
         );
       } else {
@@ -6251,13 +6684,20 @@ export class GameEngine {
           });
         }
         const route = this.computeRoute(this.playerX, this.playerZ, bestX, bestZ);
+        let trimmed = this.trimRouteForward(route.points, this.playerX, this.playerZ, this.playerYaw);
+        if (trimmed.offRouteDist > 26 && route.points.length >= 2) {
+          const fresh = this.computeRoute(this.playerX, this.playerZ, bestX, bestZ, true);
+          trimmed = this.trimRouteForward(fresh.points, this.playerX, this.playerZ, this.playerYaw);
+        }
+        this.trimmedRoutePoints = trimmed.points;
+        this.trimmedRouteLengthMeters = trimmed.lengthMeters;
         this.world.updateGpsRoute(
           this.playerX,
           this.playerZ,
           bestX,
           bestZ,
           true,
-          route.points,
+          trimmed.points,
           this.realCityActive,
         );
       }
@@ -6270,6 +6710,8 @@ export class GameEngine {
         this.customWaypoint = null;
         this.lastRouteKey = '';
         this.lastRoutePoints = [];
+        this.trimmedRoutePoints = [];
+        this.trimmedRouteLengthMeters = 0;
         this.world.updateGpsRoute(0, 0, 0, 0, false);
       } else {
         const route = this.computeRoute(
@@ -6278,19 +6720,24 @@ export class GameEngine {
           this.customWaypoint.x,
           this.customWaypoint.z,
         );
+        const trimmed = this.trimRouteForward(route.points, this.playerX, this.playerZ, this.playerYaw);
+        this.trimmedRoutePoints = trimmed.points;
+        this.trimmedRouteLengthMeters = trimmed.lengthMeters;
         this.world.updateGpsRoute(
           this.playerX,
           this.playerZ,
           this.customWaypoint.x,
           this.customWaypoint.z,
           true,
-          route.points,
+          trimmed.points,
           this.realCityActive,
         );
       }
     } else {
       this.lastRouteKey = '';
       this.lastRoutePoints = [];
+      this.trimmedRoutePoints = [];
+      this.trimmedRouteLengthMeters = 0;
       this.world.updateGpsRoute(0, 0, 0, 0, false);
     }
   }
@@ -6301,28 +6748,70 @@ export class GameEngine {
     pivotZ: number,
     desired: THREE.Vector3,
   ): void {
-    // Ray-march 6 steps from pivot to desired camera position so camera never clips inside buildings or terrain
-    for (let step = 1; step <= 6; step++) {
-      const t = step / 6;
+    // Ray-march 14 steps from pivot to desired camera position so camera never clips inside buildings or tree canopies
+    const realCollision =
+      this.realCityActive && this.realCityManager ? this.realCityManager.getCollisionSystem?.() : null;
+    const realTrees: [number, number][] =
+      this.realCityActive && this.realCityManager?.builtScene?.treePositions
+        ? this.realCityManager.builtScene.treePositions
+        : [];
+
+    for (let step = 1; step <= 14; step++) {
+      const t = step / 14;
       const cx = THREE.MathUtils.lerp(pivotX, desired.x, t);
       const cz = THREE.MathUtils.lerp(pivotZ, desired.z, t);
+      const cy = THREE.MathUtils.lerp(pivotY, desired.y, t);
 
-      for (let i = 0; i < this.world.colliders.length; i++) {
-        const c = this.world.colliders[i];
-        if (
-          cx > c.minX - 0.45 &&
-          cx < c.maxX + 0.45 &&
-          cz > c.minZ - 0.45 &&
-          cz < c.maxZ + 0.45
-        ) {
-          const safeT = Math.max(0.22, (step - 1) / 6);
+      if (realCollision) {
+        if (realCollision.checkCircle?.(cx, cz, 0.65)) {
+          const safeT = Math.max(0.18, (step - 1) / 14);
           desired.x = THREE.MathUtils.lerp(pivotX, desired.x, safeT);
           desired.z = THREE.MathUtils.lerp(pivotZ, desired.z, safeT);
           desired.y = THREE.MathUtils.lerp(pivotY, desired.y, safeT);
-          return;
+          break;
+        }
+      } else {
+        let hit = false;
+        for (let i = 0; i < this.world.colliders.length; i++) {
+          const c = this.world.colliders[i];
+          if (
+            cx > c.minX - 0.5 &&
+            cx < c.maxX + 0.5 &&
+            cz > c.minZ - 0.5 &&
+            cz < c.maxZ + 0.5
+          ) {
+            const safeT = Math.max(0.18, (step - 1) / 14);
+            desired.x = THREE.MathUtils.lerp(pivotX, desired.x, safeT);
+            desired.z = THREE.MathUtils.lerp(pivotZ, desired.z, safeT);
+            desired.y = THREE.MathUtils.lerp(pivotY, desired.y, safeT);
+            hit = true;
+            break;
+          }
+        }
+        if (hit) break;
+      }
+
+      // Avoid clipping inside rounded urban tree canopies
+      if (realTrees.length > 0 && cy < 4.5) {
+        for (let i = 0; i < realTrees.length; i++) {
+          const tp = realTrees[i];
+          if (Math.hypot(cx - tp[0], cz - tp[1]) < 1.55) {
+            desired.y = Math.max(desired.y, 4.75);
+            break;
+          }
         }
       }
     }
+
+    // Expulsion guarantee: if camera somehow ends inside a polygon after damping/shake, push it cleanly outside
+    if (realCollision?.resolvePolygonDisplacement) {
+      const expelled = realCollision.resolvePolygonDisplacement(desired.x, desired.z, 0.85);
+      if (expelled.collided) {
+        desired.x = expelled.x;
+        desired.z = expelled.z;
+      }
+    }
+
     const groundAtCam = this.surfaceY(desired.x, desired.z);
     if (desired.y < groundAtCam + 0.75) {
       desired.y = groundAtCam + 0.75;
@@ -6518,6 +7007,8 @@ export class GameEngine {
       this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _camDesired.x, 10, dt);
       this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _camDesired.y, 8, dt);
       this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camDesired.z, 10, dt);
+      // Re-clamp actual damped position so fast cornering never swings the camera into a wall
+      this.clampCameraToWorld(this.playerX, py + baseHeight * 0.8, this.playerZ, this.camera.position);
     }
 
     // Camera impact shake decay
@@ -6645,7 +7136,9 @@ export class GameEngine {
         this.deliveryPhase === 'TO_DEPOT' ? depotMarker.x : this.activeOrder.targetX;
       const tz =
         this.deliveryPhase === 'TO_DEPOT' ? depotMarker.z : this.activeOrder.targetZ;
-      if (this.lastRoutePoints.length >= 2 && this.lastRouteLengthMeters > 0) {
+      if (this.trimmedRoutePoints.length >= 2 && this.trimmedRouteLengthMeters > 0) {
+        deliveryDistanceMeters = Math.round(this.trimmedRouteLengthMeters);
+      } else if (this.lastRoutePoints.length >= 2 && this.lastRouteLengthMeters > 0) {
         deliveryDistanceMeters = Math.round(this.lastRouteLengthMeters);
       } else {
         deliveryDistanceMeters = Math.round(
@@ -6682,12 +7175,32 @@ export class GameEngine {
       realCityStatus: this.realCityStatus,
       autopilotActive: this.autopilotActive,
       routeWaypoints:
-        this.lastRoutePoints.length >= 2
-          ? this.lastRoutePoints.map(([x, z]) => ({ x, z }))
-          : undefined,
+        this.trimmedRoutePoints.length >= 2
+          ? this.trimmedRoutePoints.map(([x, z]) => ({ x, z }))
+          : this.lastRoutePoints.length >= 2
+            ? this.lastRoutePoints.map(([x, z]) => ({ x, z }))
+            : undefined,
       mapRoads: this.realCityActive && this.minimapCache ? this.minimapCache.roads : undefined,
+      mapAreas: this.realCityActive && this.minimapCache ? this.minimapCache.areas : undefined,
       mapDepotPos: this.getActiveDepotMarkerPos(),
       mapPois: this.realCityActive && this.minimapCache ? this.minimapCache.pois : undefined,
+      debugInfo: this.debugHudEnabled
+        ? {
+            fps: this.currentFps,
+            drawCalls: this.lastSceneDrawCalls || this.renderer.info.render.calls,
+            triangles: this.lastSceneTriangles || this.renderer.info.render.triangles,
+            buildingsLoaded: this.realCityManager?.cityModel?.buildings?.length ?? this.world.colliders.length,
+            buildingsRemoved: this.realCityManager?.cityModel?.removedOverlapsCount ?? 0,
+            roadSegments: this.realCityManager?.cityModel?.roads?.length ?? 0,
+            treesCount: this.realCityManager?.builtScene?.treePositions?.length ?? 0,
+            relocatedProps: this.realCityManager?.builtScene?.relocatedPropsCount ?? 0,
+            gameTime: `${String(Math.floor(this.gameTimeMinutes / 60)).padStart(2, '0')}:${String(Math.floor(this.gameTimeMinutes % 60)).padStart(2, '0')}`,
+            buildingsNearCorridor: this.realCityManager?.builtScene?.buildingsNearCorridor ?? 0,
+            spawnNearestBldgDist: this.realCityManager?.builtScene?.spawnNearestBldgDist ?? 0,
+            visibleChunks: this.realCityManager?.builtScene?.visibleChunks ?? 0,
+            totalChunks: this.realCityManager?.builtScene?.totalChunks ?? 0,
+          }
+        : undefined,
       inVehicle: this.inVehicle,
       activeVehicleId: this.activeVehicleId,
       activeVehicleName: spec.name,
@@ -6709,9 +7222,36 @@ export class GameEngine {
       activeDeliveryElapsedSec: this.activeOrderStartTime > 0
         ? Math.max(0, parseFloat(((performance.now() / 1000) - this.activeOrderStartTime).toFixed(1)))
         : 0,
-      activeRouteRecord: this.activeOrder
-        ? (this.leaderboard.routes[this.getRouteIdForOrder(this.activeOrder)] ?? null)
-        : null,
+      activeRouteRecord: (() => {
+        if (!this.activeOrder) return null;
+        const propGold = Math.max(35, Math.round(this.activeOrder.distanceMeters / 8 + 30));
+        const rec = this.leaderboard.routes[this.getRouteIdForOrder(this.activeOrder)] ?? null;
+        if (!rec) {
+          return {
+            routeId: this.getRouteIdForOrder(this.activeOrder),
+            routeName: this.activeOrder.address,
+            fromDistrict: this.realCityActive ? 'Vista Alegre' : 'Centro',
+            toDistrict: this.activeOrder.districtName,
+            targetTimeSec: Math.round(propGold * 1.15),
+            goldTimeSec: propGold,
+            silverTimeSec: Math.round(propGold * 1.28),
+            bronzeTimeSec: Math.round(propGold * 1.6),
+            bestTimeSec: null,
+            bestSpeedKmh: 0,
+            bestEarnings: 0,
+            totalRuns: 0,
+            medal: null,
+          };
+        }
+        const bestValid = rec.bestTimeSec !== null && rec.bestTimeSec <= 300 ? rec.bestTimeSec : null;
+        return {
+          ...rec,
+          goldTimeSec: this.realCityActive ? propGold : Math.max(rec.goldTimeSec, propGold),
+          silverTimeSec: this.realCityActive ? Math.round(propGold * 1.28) : rec.silverTimeSec,
+          bronzeTimeSec: this.realCityActive ? Math.round(propGold * 1.6) : rec.bronzeTimeSec,
+          bestTimeSec: bestValid,
+        };
+      })(),
       availableOrders: this.availableOrders,
       interactionPrompt: this.getCurrentInteractionPrompt(),
       customWaypoint: this.customWaypoint,
@@ -6880,9 +7420,9 @@ export class GameEngine {
       this.sunLight.shadow.map = null;
     }
 
-    // Planar river reflections (256 medium, 512 high; disabled on Low / SoftwareGL)
+    // Planar river reflections (disabled in real city mode where procedural river is hidden)
     const reflRes = targetMapSize >= 2048 ? 512 : 256;
-    this.world.setPlanarReflection(allowHeavy && eff.planarReflection, reflRes);
+    this.world.setPlanarReflection(!this.realCityActive && allowHeavy && eff.planarReflection, reflRes);
 
     // Volumetric light cones (streetlamps + vehicle headlights)
     this.world.setVolumetricLights(allowHeavy && eff.volumetricLight);

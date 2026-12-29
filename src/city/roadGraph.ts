@@ -34,11 +34,13 @@ export class RealRoadGraph {
       const type = r[1] || 'residential';
       let width = r[2];
       if (!width || width <= 0) {
-        if (name.toLowerCase().includes('avenida')) width = 12.0;
-        else if (type === 'tertiary') width = 10.0;
-        else if (type === 'footway' || type === 'steps') width = 3.8;
-        else if (type === 'service') width = 4.8;
-        else width = 7.5; // standard residential street
+        if (name.toLowerCase().includes('avenida') || type === 'primary' || type === 'trunk') width = 12.5;
+        else if (type === 'secondary') width = 10.0;
+        else if (type === 'tertiary') width = 9.0;
+        else if (type === 'service' || type === 'living_street') width = 4.8;
+        else width = 6.5; // standard residential street
+      } else {
+        width = Math.max(4.5, Math.min(14.5, width));
       }
       const lanes = r[3] > 0 ? r[3] : (width >= 11 ? 2 : 1);
       return {
@@ -51,34 +53,45 @@ export class RealRoadGraph {
       };
     });
 
-    // 1. Bridges over Rio Bananal & Rio Paraíba do Sul to bridge disconnected riverbank sectors
-    // Connects Avenida Beira Rio / Rua Arão Alves de Souza [-57.6, 441.5] across Rio Bananal to Rua Antenor Miguel da Silva [119.5, 363.9]
-    rawRoads.push({
-      id: 'osm_bridge_bananal',
-      name: 'Ponte Rio Bananal',
-      type: 'tertiary',
-      width: 11.0,
-      lanes: 2,
-      pts: [
-        [-57.6, 441.5],
-        [-8.9, 432.4],
-        [55.3, 398.2],
-        [119.5, 363.9],
-      ],
-    });
-
-    // Connects north spur across river to Avenida Presidente Tancredo Neves
-    rawRoads.push({
-      id: 'osm_bridge_paraiba',
-      name: 'Ponte Rio Paraíba do Sul',
-      type: 'tertiary',
-      width: 12.0,
-      lanes: 2,
-      pts: [
-        [-380.5, -393.6],
-        [-378.4, -425.3],
-      ],
-    });
+    // Only keep bridge connectors if a real OSM river/stream waterway actually exists near them
+    const riverAreas = dataset.areas.filter((a) => a[0] === 'river' && a[2].length >= 2);
+    const hasRiverNear = (tx: number, tz: number, maxDist: number): boolean => {
+      for (let i = 0; i < riverAreas.length; i++) {
+        const pts = riverAreas[i][2];
+        for (let j = 0; j < pts.length; j++) {
+          if (Math.hypot(pts[j][0] - tx, pts[j][1] - tz) <= maxDist) return true;
+        }
+      }
+      return false;
+    };
+    if (hasRiverNear(30, 405, 85)) {
+      rawRoads.push({
+        id: 'osm_bridge_bananal',
+        name: 'Ponte Rio Bananal',
+        type: 'tertiary',
+        width: 10.0,
+        lanes: 2,
+        pts: [
+          [-57.6, 441.5],
+          [-8.9, 432.4],
+          [55.3, 398.2],
+          [119.5, 363.9],
+        ],
+      });
+    }
+    if (hasRiverNear(-380, -410, 65)) {
+      rawRoads.push({
+        id: 'osm_bridge_paraiba',
+        name: 'Ponte Rio Paraíba do Sul',
+        type: 'tertiary',
+        width: 10.5,
+        lanes: 2,
+        pts: [
+          [-380.5, -393.6],
+          [-378.4, -425.3],
+        ],
+      });
+    }
 
     // 2. Snap endpoints within <= 8m to other road endpoints or segments (inserting split points)
     for (let r1 = 0; r1 < rawRoads.length; r1++) {
@@ -153,6 +166,7 @@ export class RealRoadGraph {
       return n;
     };
 
+    const seenSegIndex = new Map<string, number>();
     let segCount = 0;
     rawRoads.forEach((r) => {
       const isBridge = r.name.toLowerCase().includes('ponte');
@@ -160,20 +174,31 @@ export class RealRoadGraph {
         const p1 = r.pts[i];
         const p2 = r.pts[i + 1];
         const len = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]);
-        if (len < 0.2) continue;
+        if (len < 0.35) continue;
 
         const n1 = getNode(p1[0], p1[1], isBridge);
         const n2 = getNode(p2[0], p2[1], isBridge);
+        if (n1.id === n2.id) continue;
 
-        if (n1.id !== n2.id) {
-          if (!n1.edges.some((e) => e.toId === n2.id)) {
-            n1.edges.push({ toId: n2.id, cost: len, roadName: r.name, isBridge });
-          }
-          if (!n2.edges.some((e) => e.toId === n1.id)) {
-            n2.edges.push({ toId: n1.id, cost: len, roadName: r.name, isBridge });
-          }
+        // Deduplicate overlapping OSM way segments between the same snapped node pair
+        const undirKey = n1.id < n2.id ? `${n1.id}|${n2.id}` : `${n2.id}|${n1.id}`;
+        const existingIdx = seenSegIndex.get(undirKey);
+        if (existingIdx !== undefined) {
+          const prev = this.segments[existingIdx];
+          if (r.width > prev.width) prev.width = r.width;
+          if (!prev.name && r.name) prev.name = r.name;
+          if (isBridge) prev.isBridge = true;
+          continue;
         }
 
+        if (!n1.edges.some((e) => e.toId === n2.id)) {
+          n1.edges.push({ toId: n2.id, cost: len, roadName: r.name, isBridge });
+        }
+        if (!n2.edges.some((e) => e.toId === n1.id)) {
+          n2.edges.push({ toId: n1.id, cost: len, roadName: r.name, isBridge });
+        }
+
+        seenSegIndex.set(undirKey, this.segments.length);
         this.segments.push({
           id: `${r.id}_s${segCount++}`,
           name: r.name,
@@ -380,7 +405,7 @@ export class RealRoadGraph {
 
   /**
    * Finds a road spawn near (preferX, preferZ) on the largest connected component
-   * facing a direction with >= 15m completely unobstructed ahead (flipping 180° or
+   * facing a direction with >= 40m completely unobstructed ahead (flipping 180° or
    * moving to a nearby main segment if blocked by a dead-end or building).
    */
   public findClearRoadSpawn(
@@ -389,7 +414,7 @@ export class RealRoadGraph {
     isBlocked: (x: number, z: number, radius: number) => boolean,
   ): { x: number; z: number; yaw: number; streetName: string; width: number } {
     const candidates = this.mainSegments
-      .filter((s) => s.type !== 'footway' && s.type !== 'steps' && s.type !== 'path' && s.length >= 12)
+      .filter((s) => s.type !== 'footway' && s.type !== 'steps' && s.type !== 'path' && s.length >= 16)
       .map((s) => {
         const dx = s.x2 - s.x1;
         const dz = s.z2 - s.z1;
@@ -398,21 +423,35 @@ export class RealRoadGraph {
         const px = s.x1 + dx * t;
         const pz = s.z1 + dz * t;
         const dist = Math.hypot(px - preferX, pz - preferZ);
-        // Slightly prefer wider/named roads when nearby
-        const score = dist - (s.width >= 9 ? 14 : 0) - (s.name ? 6 : 0) - (s.length >= 22 ? 8 : 0);
+        const score = dist - (s.width >= 9 ? 22 : 0) - (s.name ? 8 : 0) - (s.length >= 35 ? 16 : 0);
         return { s, px, pz, dist, score, baseYaw: Math.atan2(dx, dz) };
       })
       .sort((a, b) => a.score - b.score);
 
-    const isClearAhead = (ox: number, oz: number, yaw: number, minDist = 15): boolean => {
+    const measureSightline = (ox: number, oz: number, yaw: number, maxDist = 62): number => {
       const fx = Math.sin(yaw);
       const fz = Math.cos(yaw);
-      for (let d = 0; d <= Math.max(minDist, 18); d += 2.0) {
-        if (isBlocked(ox + fx * d, oz + fz * d, d === 0 ? 1.8 : 1.5)) {
-          return false;
+      const leftYaw = yaw - 0.12; // ~7° cone flank
+      const rightYaw = yaw + 0.12;
+      const lx = Math.sin(leftYaw);
+      const lz = Math.cos(leftYaw);
+      const rx = Math.sin(rightYaw);
+      const rz = Math.cos(rightYaw);
+
+      for (let d = 0; d <= maxDist; d += 2.5) {
+        if (isBlocked(ox + fx * d, oz + fz * d, d === 0 ? 2.4 : 2.3)) {
+          return d;
+        }
+        if (d >= 12) {
+          if (
+            isBlocked(ox + lx * d, oz + lz * d, 1.5) ||
+            isBlocked(ox + rx * d, oz + rz * d, 1.5)
+          ) {
+            return d;
+          }
         }
       }
-      return true;
+      return maxDist;
     };
 
     const hasClearExitGraph = (x: number, z: number, seg: RealRoadSegment, yaw: number): boolean => {
@@ -424,12 +463,12 @@ export class RealRoadGraph {
       return Boolean(aheadNode && aheadNode.edges.length >= 2);
     };
 
-    // Pass 1: Require both >=15m geometric clearance AND outgoing intersection degree >= 2
-    for (let i = 0; i < Math.min(candidates.length, 60); i++) {
+    // Pass 1: >=60m unobstructed forward cone AND connected outgoing intersection
+    for (let i = 0; i < Math.min(candidates.length, 140); i++) {
       const c = candidates[i];
-      if (isBlocked(c.px, c.pz, 1.8)) continue;
+      if (isBlocked(c.px, c.pz, 2.4)) continue;
       for (const yaw of [c.baseYaw, c.baseYaw + Math.PI]) {
-        if (isClearAhead(c.px, c.pz, yaw, 15) && hasClearExitGraph(c.px, c.pz, c.s, yaw)) {
+        if (measureSightline(c.px, c.pz, yaw, 62) >= 60 && hasClearExitGraph(c.px, c.pz, c.s, yaw)) {
           const streetName = c.s.name || this.getStreetNameAt(c.px, c.pz) || 'Vista Alegre';
           return {
             x: Number(c.px.toFixed(2)),
@@ -442,24 +481,45 @@ export class RealRoadGraph {
       }
     }
 
-    // Pass 2: Any >=15m geometrically unobstructed direction
-    for (let i = 0; i < Math.min(candidates.length, 80); i++) {
+    // Pass 2: pick candidate + direction with the longest unobstructed forward sightline
+    let bestPick: { x: number; z: number; yaw: number; streetName: string; width: number; clearDist: number } | null = null;
+    for (let i = 0; i < Math.min(candidates.length, 160); i++) {
       const c = candidates[i];
+      if (isBlocked(c.px, c.pz, 2.4)) continue;
       for (const yaw of [c.baseYaw, c.baseYaw + Math.PI]) {
-        if (isClearAhead(c.px, c.pz, yaw, 15)) {
-          const streetName = c.s.name || this.getStreetNameAt(c.px, c.pz) || 'Vista Alegre';
-          return {
+        const clearDist = measureSightline(c.px, c.pz, yaw, 62);
+        const exitBonus = hasClearExitGraph(c.px, c.pz, c.s, yaw) ? 6 : 0;
+        if (!bestPick || clearDist + exitBonus > bestPick.clearDist + 2) {
+          bestPick = {
             x: Number(c.px.toFixed(2)),
             z: Number(c.pz.toFixed(2)),
             yaw,
-            streetName,
+            streetName: c.s.name || this.getStreetNameAt(c.px, c.pz) || 'Vista Alegre',
             width: c.s.width,
+            clearDist: clearDist + exitBonus,
+          };
+        }
+        if (bestPick && bestPick.clearDist >= 64) {
+          return {
+            x: bestPick.x,
+            z: bestPick.z,
+            yaw: bestPick.yaw,
+            streetName: bestPick.streetName,
+            width: bestPick.width,
           };
         }
       }
     }
+    if (bestPick) {
+      return {
+        x: bestPick.x,
+        z: bestPick.z,
+        yaw: bestPick.yaw,
+        streetName: bestPick.streetName,
+        width: bestPick.width,
+      };
+    }
 
-    // Fallback: snapped nearest road
     const fallback = this.snapToNearestRoad(preferX, preferZ, true);
     if (fallback) {
       return {
@@ -470,7 +530,7 @@ export class RealRoadGraph {
         width: fallback.width,
       };
     }
-    return { x: preferX, z: preferZ, yaw: 0, streetName: 'Vista Alegre', width: 7.5 };
+    return { x: preferX, z: preferZ, yaw: 0, streetName: 'Vista Alegre', width: 6.5 };
   }
 
   /**
@@ -612,14 +672,36 @@ export class RealRoadGraph {
     }
     rawPoints.push([goalProj.px, goalProj.pz]);
 
-    // Dedupe consecutive near-identical points (< 0.5m)
-    const points: [number, number][] = [rawPoints[0]];
+    // Dedupe consecutive near-identical points (< 0.8m)
+    const deduped: [number, number][] = [rawPoints[0]];
     for (let i = 1; i < rawPoints.length; i++) {
-      const prev = points[points.length - 1];
+      const prev = deduped[deduped.length - 1];
       const cur = rawPoints[i];
-      if (Math.hypot(cur[0] - prev[0], cur[1] - prev[1]) >= 0.5 || i === rawPoints.length - 1) {
-        points.push(cur);
+      if (Math.hypot(cur[0] - prev[0], cur[1] - prev[1]) >= 0.8 || i === rawPoints.length - 1) {
+        deduped.push(cur);
       }
+    }
+
+    // Simplify colinear intermediate vertices (< 4° turn) to eliminate jitter & V-folds
+    const points: [number, number][] = [deduped[0]];
+    for (let i = 1; i < deduped.length - 1; i++) {
+      const a = points[points.length - 1];
+      const b = deduped[i];
+      const c = deduped[i + 1];
+      const v1x = b[0] - a[0];
+      const v1z = b[1] - a[1];
+      const v2x = c[0] - b[0];
+      const v2z = c[1] - b[1];
+      const l1 = Math.hypot(v1x, v1z);
+      const l2 = Math.hypot(v2x, v2z);
+      if (l1 < 0.01 || l2 < 0.01) continue;
+      const cosA = (v1x * v2x + v1z * v2z) / (l1 * l2);
+      if (cosA < 0.996) {
+        points.push(b);
+      }
+    }
+    if (deduped.length > 1) {
+      points.push(deduped[deduped.length - 1]);
     }
 
     let lengthMeters = 0;

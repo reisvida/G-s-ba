@@ -105,17 +105,58 @@ export const SmartphoneOverlay: React.FC<SmartphoneOverlayProps> = ({
       .filter((b) => b.owned)
       .reduce((s, b) => s + b.dailyIncome, 0);
 
+  const hasRealMap = Boolean(hud.realCityActive && hud.mapRoads && hud.mapRoads.length > 0);
+
+  // Compute tight viewBox bounds matching real OSM roads so click-to-GPS and rendering agree 1:1
+  const realMapBounds = React.useMemo(() => {
+    if (!hasRealMap || !hud.mapRoads) {
+      return { minX: -360, minZ: -340, w: 735, h: 680 };
+    }
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (let i = 0; i < hud.mapRoads.length; i++) {
+      const r = hud.mapRoads[i];
+      if (r.x1 < minX) minX = r.x1;
+      if (r.x2 < minX) minX = r.x2;
+      if (r.x1 > maxX) maxX = r.x1;
+      if (r.x2 > maxX) maxX = r.x2;
+      if (r.z1 < minZ) minZ = r.z1;
+      if (r.z2 < minZ) minZ = r.z2;
+      if (r.z1 > maxZ) maxZ = r.z1;
+      if (r.z2 > maxZ) maxZ = r.z2;
+    }
+    if (!Number.isFinite(minX)) {
+      return { minX: -540, minZ: -540, w: 1080, h: 1080 };
+    }
+    const pad = 28;
+    const rawW = maxX - minX + pad * 2;
+    const rawH = maxZ - minZ + pad * 2;
+    const side = Math.max(240, Math.min(1260, Math.max(rawW, rawH)));
+    const cx = (minX + maxX) * 0.5;
+    const cz = (minZ + maxZ) * 0.5;
+    return {
+      minX: Math.round(cx - side * 0.5),
+      minZ: Math.round(cz - side * 0.5),
+      w: Math.round(side),
+      h: Math.round(side),
+    };
+  }, [hasRealMap, hud.mapRoads]);
+
   const handleMapClick = (e: React.MouseEvent<SVGSVGElement>) => {
     const svg = mapSvgRef.current;
     if (!svg) return;
     const rect = svg.getBoundingClientRect();
     const nx = (e.clientX - rect.left) / rect.width;
     const nz = (e.clientY - rect.top) / rect.height;
-    // Map viewBox covers -360..375 in X (735m) and -340..340 in Z (680m)
-    const wx = Math.round(-360 + nx * 735);
-    const wz = Math.round(-340 + nz * 680);
+    const wx = Math.round(realMapBounds.minX + nx * realMapBounds.w);
+    const wz = Math.round(realMapBounds.minZ + nz * realMapBounds.h);
     onSetWaypoint(wx, wz, `Marcador GPS (${wx}, ${wz})`);
   };
+
+  const findRealPoi = (type: string) =>
+    hud.mapPois?.find((p) => p.type === type) ?? null;
 
   return (
     <div className="fixed inset-y-0 right-0 z-30 w-full sm:w-[390px] xl:w-[410px] p-2 xl:p-4 xl:pt-20 pointer-events-none flex items-end justify-end">
@@ -240,6 +281,7 @@ export const SmartphoneOverlay: React.FC<SmartphoneOverlayProps> = ({
                   <div className="flex items-center justify-between text-xs text-slate-300 pt-1">
                     <span>
                       {hud.activeOrder.productLabel} ·{' '}
+                      {hud.deliveryDistanceMeters}m ·{' '}
                       {hud.activeOrder.paymentMethod === 'dinheiro'
                         ? 'Dinheiro'
                         : 'Cartão'}
@@ -367,255 +409,343 @@ export const SmartphoneOverlay: React.FC<SmartphoneOverlayProps> = ({
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
-                  <h3 className="text-sm font-bold text-white">Mapa da Cidade</h3>
+                  <h3 className="text-sm font-bold text-white">
+                    {hasRealMap ? 'Mapa de Vista Alegre' : 'Mapa da Cidade'}
+                  </h3>
                   <p className="text-[11px] text-slate-400 truncate">
                     {hud.currentStreetName} · Toque para marcar GPS
                   </p>
                 </div>
                 <span className="text-xs font-semibold text-amber-400 shrink-0">
-                  {hud.currentDistrictName}
+                  {hasRealMap ? 'Barra Mansa/RJ' : hud.currentDistrictName}
                 </span>
               </div>
 
               <div className="rounded-xl overflow-hidden border border-slate-700 bg-slate-900">
                 <svg
                   ref={mapSvgRef}
-                  viewBox="-360 -340 735 680"
+                  viewBox={`${realMapBounds.minX} ${realMapBounds.minZ} ${realMapBounds.w} ${realMapBounds.h}`}
                   onClick={handleMapClick}
                   className="w-full h-[270px] cursor-crosshair block"
                 >
-                  <rect x="-360" y="-340" width="735" height="680" fill="#0f172a" />
-
-                  {/* District Subtle Regions */}
-                  <rect x="-340" y="-290" width="185" height="300" fill="#1e293b" opacity="0.45" />
-                  <rect x="-150" y="-130" width="295" height="165" fill="#1e293b" opacity="0.35" />
-                  <rect x="45" y="-290" width="180" height="165" fill="#1e293b" opacity="0.35" />
-
-                  {/* River Channel (Rio da Cidade) */}
                   <rect
-                    x={RIVER_BOUNDS.southMinX}
-                    y={RIVER_BOUNDS.southMinZ}
-                    width={RIVER_BOUNDS.southMaxX - RIVER_BOUNDS.southMinX}
-                    height={RIVER_BOUNDS.southMaxZ - RIVER_BOUNDS.southMinZ}
-                    fill="#0c4a6e"
-                  />
-                  <rect
-                    x={RIVER_BOUNDS.eastMinX}
-                    y={RIVER_BOUNDS.eastMinZ}
-                    width={RIVER_BOUNDS.eastMaxX - RIVER_BOUNDS.eastMinX}
-                    height={RIVER_BOUNDS.eastMaxZ - RIVER_BOUNDS.eastMinZ}
-                    fill="#0c4a6e"
+                    x={realMapBounds.minX}
+                    y={realMapBounds.minZ}
+                    width={realMapBounds.w}
+                    height={realMapBounds.h}
+                    fill="#0f172a"
                   />
 
-                  {/* Praça da Matriz */}
-                  <rect
-                    x={CITY_PARK_RECT.x - CITY_PARK_RECT.w * 0.5}
-                    y={CITY_PARK_RECT.z - CITY_PARK_RECT.d * 0.5}
-                    width={CITY_PARK_RECT.w}
-                    height={CITY_PARK_RECT.d}
-                    rx="4"
-                    fill="#15803d"
-                  />
+                  {hasRealMap ? (
+                    <>
+                      {/* Real OSM Parks & Waterways ONLY (no fake L-shaped Rio Azul!) */}
+                      {hud.mapAreas?.map((area, idx) => {
+                        if (!area.pts || area.pts.length < 2) return null;
+                        const ptsStr = area.pts.map(([x, z]) => `${x},${z}`).join(' ');
+                        if (area.kind === 'river') {
+                          return (
+                            <polyline
+                              key={`area_r_${idx}`}
+                              points={ptsStr}
+                              fill="none"
+                              stroke="#0284c7"
+                              strokeWidth={Math.max(5, realMapBounds.w * 0.008)}
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                          );
+                        }
+                        if (area.pts.length < 3) return null;
+                        return (
+                          <polygon
+                            key={`area_p_${idx}`}
+                            points={ptsStr}
+                            fill={area.kind === 'water' ? '#0284c7' : '#1e4620'}
+                            opacity={0.85}
+                          />
+                        );
+                      })}
 
-                  {/* Roads */}
-                  {ROAD_SEGMENTS.map((seg) => (
-                    <line
-                      key={seg.id}
-                      x1={seg.x1}
-                      y1={seg.z1}
-                      x2={seg.x2}
-                      y2={seg.z2}
-                      stroke={
-                        seg.id === 'ew_ponte_rio'
-                          ? '#94a3b8'
-                          : seg.surface === 'dirt'
-                            ? '#9a5b38'
-                            : seg.surface === 'alley'
-                              ? '#64748b'
-                              : '#475569'
-                      }
-                      strokeWidth={Math.max(4, seg.width)}
-                      strokeLinecap="round"
-                    />
-                  ))}
+                      {/* Real OSM Roads — casing pass */}
+                      {hud.mapRoads!.map((seg, i) => (
+                        <line
+                          key={`rc_${i}`}
+                          x1={seg.x1}
+                          y1={seg.z1}
+                          x2={seg.x2}
+                          y2={seg.z2}
+                          stroke="#020617"
+                          strokeWidth={Math.max(4, seg.width + 2.4)}
+                          strokeLinecap="round"
+                        />
+                      ))}
 
-                  {/* Street Names */}
-                  <text x="-105" y="31" fill="#cbd5e1" fontSize="12" fontWeight="600">
-                    Rua das Flores
-                  </text>
-                  <text x="-105" y="-69" fill="#cbd5e1" fontSize="12" fontWeight="600">
-                    Av. Central
-                  </text>
-                  <text x="-105" y="131" fill="#cbd5e1" fontSize="11" fontWeight="600">
-                    Rua da Paz
-                  </text>
-                  <text x="68" y="-268" fill="#cbd5e1" fontSize="11" fontWeight="600">
-                    Av. dos Ipês
-                  </text>
-                  <text x="275" y="-72" fill="#e2e8f0" fontSize="11" fontWeight="700">
-                    Ponte
-                  </text>
-                  <text
-                    x="-62"
-                    y="-18"
-                    fill="#cbd5e1"
-                    fontSize="11"
-                    fontWeight="600"
-                    transform="rotate(-90 -62 -18)"
-                  >
-                    Av. Brasil
-                  </text>
-                  <text
-                    x="228"
-                    y="15"
-                    fill="#cbd5e1"
-                    fontSize="11"
-                    fontWeight="600"
-                    transform="rotate(-90 228 15)"
-                  >
-                    BR-116
-                  </text>
+                      {/* Real OSM Roads — bright legible surface */}
+                      {hud.mapRoads!.map((seg, i) => (
+                        <line
+                          key={`rs_${i}`}
+                          x1={seg.x1}
+                          y1={seg.z1}
+                          x2={seg.x2}
+                          y2={seg.z2}
+                          stroke={
+                            seg.isBridge
+                              ? '#f8fafc'
+                              : seg.surface === 'alley'
+                                ? '#94a3b8'
+                                : seg.width >= 10
+                                  ? '#e2e8f0'
+                                  : '#cbd5e1'
+                          }
+                          strokeWidth={Math.max(2.2, seg.width)}
+                          strokeLinecap="round"
+                        />
+                      ))}
 
-                  {/* Neighborhood Labels */}
-                  <text x="-250" y="-210" fill="#94a3b8" fontSize="17" fontWeight="700">
-                    MORRO
-                  </text>
-                  <text x="-45" y="-92" fill="#94a3b8" fontSize="16" fontWeight="700">
-                    CENTRO
-                  </text>
-                  <text x="-115" y="195" fill="#94a3b8" fontSize="17" fontWeight="700">
-                    VILA NOVA
-                  </text>
-                  <text x="85" y="-225" fill="#94a3b8" fontSize="16" fontWeight="700">
-                    JARDIM VIP
-                  </text>
-                  <text x="80" y="175" fill="#94a3b8" fontSize="16" fontWeight="700">
-                    INDUSTRIAL
-                  </text>
-                  <text x="25" y="305" fill="#7dd3fc" fontSize="14" fontWeight="700">
-                    RIO AZUL
-                  </text>
+                      {/* Active Route Polyline (matches 3D ribbon & Minimap 1:1) */}
+                      {hud.routeWaypoints && hud.routeWaypoints.length >= 2 && (
+                        <>
+                          <polyline
+                            points={hud.routeWaypoints.map((p) => `${p.x},${p.z}`).join(' ')}
+                            fill="none"
+                            stroke="#0f172a"
+                            strokeWidth={Math.max(10, realMapBounds.w * 0.015)}
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                          <polyline
+                            points={hud.routeWaypoints.map((p) => `${p.x},${p.z}`).join(' ')}
+                            fill="none"
+                            stroke={hud.deliveryPhase === 'TO_DEPOT' ? '#22d3ee' : '#38bdf8'}
+                            strokeWidth={Math.max(5.5, realMapBounds.w * 0.0085)}
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                        </>
+                      )}
 
-                  {/* Civic Landmarks */}
-                  {CITY_LANDMARKS.filter((l) => l.kind === 'church' || l.kind === 'school' || l.kind === 'plaza').map((lm) => (
-                    <g key={lm.id}>
-                      <rect
-                        x={lm.x - 7}
-                        y={lm.z - 7}
-                        width={14}
-                        height={14}
-                        rx="3"
-                        fill={lm.kind === 'church' ? '#a855f7' : lm.kind === 'school' ? '#0ea5e9' : '#22c55e'}
-                        stroke="#ffffff"
-                        strokeWidth="1.5"
-                      />
+                      {/* Real POIs */}
+                      {(hud.mapPois ?? []).map((p, idx) => (
+                        <circle
+                          key={`poi_${idx}`}
+                          cx={p.x}
+                          cy={p.z}
+                          r={Math.max(8, realMapBounds.w * 0.014)}
+                          fill={
+                            p.type === 'depot'
+                              ? '#f97316'
+                              : p.type === 'gas_station'
+                                ? '#22c55e'
+                                : p.type === 'workshop'
+                                  ? '#eab308'
+                                  : '#3b82f6'
+                          }
+                          stroke="#ffffff"
+                          strokeWidth={Math.max(2, realMapBounds.w * 0.003)}
+                        />
+                      ))}
+
+                      {/* Real City Label */}
                       <text
-                        x={lm.x}
-                        y={lm.z + 20}
-                        textAnchor="middle"
+                        x={realMapBounds.minX + 18}
+                        y={realMapBounds.minZ + Math.max(24, realMapBounds.h * 0.045)}
                         fill="#e2e8f0"
-                        fontSize="10"
-                        fontWeight="700"
+                        fontSize={Math.max(18, realMapBounds.w * 0.032)}
+                        fontWeight="800"
+                        opacity="0.82"
                       >
-                        {lm.shortLabel}
+                        VISTA ALEGRE · N ↑
                       </text>
-                    </g>
-                  ))}
+                    </>
+                  ) : (
+                    <>
+                      {/* Procedural Vila Nova Fallback Map */}
+                      <rect x="-340" y="-290" width="185" height="300" fill="#1e293b" opacity="0.45" />
+                      <rect x="-150" y="-130" width="295" height="165" fill="#1e293b" opacity="0.35" />
+                      <rect x="45" y="-290" width="180" height="165" fill="#1e293b" opacity="0.35" />
+
+                      <rect
+                        x={RIVER_BOUNDS.southMinX}
+                        y={RIVER_BOUNDS.southMinZ}
+                        width={RIVER_BOUNDS.southMaxX - RIVER_BOUNDS.southMinX}
+                        height={RIVER_BOUNDS.southMaxZ - RIVER_BOUNDS.southMinZ}
+                        fill="#0c4a6e"
+                      />
+                      <rect
+                        x={RIVER_BOUNDS.eastMinX}
+                        y={RIVER_BOUNDS.eastMinZ}
+                        width={RIVER_BOUNDS.eastMaxX - RIVER_BOUNDS.eastMinX}
+                        height={RIVER_BOUNDS.eastMaxZ - RIVER_BOUNDS.eastMinZ}
+                        fill="#0c4a6e"
+                      />
+                      <rect
+                        x={CITY_PARK_RECT.x - CITY_PARK_RECT.w * 0.5}
+                        y={CITY_PARK_RECT.z - CITY_PARK_RECT.d * 0.5}
+                        width={CITY_PARK_RECT.w}
+                        height={CITY_PARK_RECT.d}
+                        rx="4"
+                        fill="#15803d"
+                      />
+                      {ROAD_SEGMENTS.map((seg) => (
+                        <line
+                          key={seg.id}
+                          x1={seg.x1}
+                          y1={seg.z1}
+                          x2={seg.x2}
+                          y2={seg.z2}
+                          stroke={
+                            seg.id === 'ew_ponte_rio'
+                              ? '#94a3b8'
+                              : seg.surface === 'dirt'
+                                ? '#9a5b38'
+                                : seg.surface === 'alley'
+                                  ? '#64748b'
+                                  : '#475569'
+                          }
+                          strokeWidth={Math.max(4, seg.width)}
+                          strokeLinecap="round"
+                        />
+                      ))}
+                      <text x="-105" y="31" fill="#cbd5e1" fontSize="12" fontWeight="600">Rua das Flores</text>
+                      <text x="-105" y="-69" fill="#cbd5e1" fontSize="12" fontWeight="600">Av. Central</text>
+                      <text x="-105" y="131" fill="#cbd5e1" fontSize="11" fontWeight="600">Rua da Paz</text>
+                      <text x="68" y="-268" fill="#cbd5e1" fontSize="11" fontWeight="600">Av. dos Ipês</text>
+                      <text x="275" y="-72" fill="#e2e8f0" fontSize="11" fontWeight="700">Ponte</text>
+                      <text x="-62" y="-18" fill="#cbd5e1" fontSize="11" fontWeight="600" transform="rotate(-90 -62 -18)">Av. Brasil</text>
+                      <text x="228" y="15" fill="#cbd5e1" fontSize="11" fontWeight="600" transform="rotate(-90 228 15)">BR-116</text>
+                      <text x="-250" y="-210" fill="#94a3b8" fontSize="17" fontWeight="700">MORRO</text>
+                      <text x="-45" y="-92" fill="#94a3b8" fontSize="16" fontWeight="700">CENTRO</text>
+                      <text x="-115" y="195" fill="#94a3b8" fontSize="17" fontWeight="700">VILA NOVA</text>
+                      <text x="85" y="-225" fill="#94a3b8" fontSize="16" fontWeight="700">JARDIM VIP</text>
+                      <text x="80" y="175" fill="#94a3b8" fontSize="16" fontWeight="700">INDUSTRIAL</text>
+                      <text x="25" y="305" fill="#7dd3fc" fontSize="14" fontWeight="700">RIO AZUL</text>
+                      {CITY_LANDMARKS.filter((l) => l.kind === 'church' || l.kind === 'school' || l.kind === 'plaza').map((lm) => (
+                        <g key={lm.id}>
+                          <rect
+                            x={lm.x - 7}
+                            y={lm.z - 7}
+                            width={14}
+                            height={14}
+                            rx="3"
+                            fill={lm.kind === 'church' ? '#a855f7' : lm.kind === 'school' ? '#0ea5e9' : '#22c55e'}
+                            stroke="#ffffff"
+                            strokeWidth="1.5"
+                          />
+                          <text x={lm.x} y={lm.z + 20} textAnchor="middle" fill="#e2e8f0" fontSize="10" fontWeight="700">
+                            {lm.shortLabel}
+                          </text>
+                        </g>
+                      ))}
+                      {WORLD_POIS.filter((p) => p.type !== 'speed_camera').map((p) => (
+                        <circle
+                          key={p.id}
+                          cx={p.x}
+                          cy={p.z}
+                          r={10}
+                          fill={
+                            p.type === 'depot'
+                              ? '#f97316'
+                              : p.type === 'gas_station'
+                                ? '#22c55e'
+                                : p.type === 'workshop'
+                                  ? '#eab308'
+                                  : '#3b82f6'
+                          }
+                          stroke="#ffffff"
+                          strokeWidth="2.5"
+                        />
+                      ))}
+                      {hud.routeWaypoints && hud.routeWaypoints.length >= 2 && (
+                        <polyline
+                          points={hud.routeWaypoints.map((p) => `${p.x},${p.z}`).join(' ')}
+                          fill="none"
+                          stroke={hud.deliveryPhase === 'TO_DEPOT' ? '#22d3ee' : '#38bdf8'}
+                          strokeWidth="5"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      )}
+                    </>
+                  )}
 
                   {/* Parked Fleet Vehicles */}
-                  {hud.parkedVehicles.map((pv) => (
-                    <g key={pv.typeId}>
+                  {hud.parkedVehicles.map((pv) => {
+                    const sz = hasRealMap ? Math.max(10, realMapBounds.w * 0.015) : 12;
+                    return (
                       <rect
-                        x={pv.x - 6}
-                        y={pv.z - 6}
-                        width={12}
-                        height={12}
-                        rx="2.5"
+                        key={pv.typeId}
+                        x={pv.x - sz * 0.5}
+                        y={pv.z - sz * 0.5}
+                        width={sz}
+                        height={sz}
+                        rx={sz * 0.2}
                         fill={pv.isMoto ? '#38bdf8' : '#fb923c'}
                         stroke="#0f172a"
-                        strokeWidth="1.8"
+                        strokeWidth={Math.max(1.8, realMapBounds.w * 0.0025)}
                       />
-                      <text
-                        x={pv.x}
-                        y={pv.z - 9}
-                        textAnchor="middle"
-                        fill={pv.isMoto ? '#7dd3fc' : '#fdba74'}
-                        fontSize="9"
-                        fontWeight="700"
-                      >
-                        {pv.isMoto ? 'MOTO' : 'PICAPE'}
-                      </text>
-                    </g>
-                  ))}
-
-                  {/* POIs */}
-                  {WORLD_POIS.filter((p) => p.type !== 'speed_camera').map((p) => (
-                    <circle
-                      key={p.id}
-                      cx={p.x}
-                      cy={p.z}
-                      r={10}
-                      fill={
-                        p.type === 'depot'
-                          ? '#f97316'
-                          : p.type === 'gas_station'
-                            ? '#22c55e'
-                            : p.type === 'workshop'
-                              ? '#eab308'
-                              : '#3b82f6'
-                      }
-                      stroke="#ffffff"
-                      strokeWidth="2.5"
-                    />
-                  ))}
+                    );
+                  })}
 
                   {/* Active Target or Custom Waypoint */}
                   {hud.activeOrder && (
                     <circle
                       cx={
                         hud.deliveryPhase === 'TO_DEPOT'
-                          ? -120
+                          ? (hud.mapDepotPos?.x ?? -120)
                           : hud.activeOrder.targetX
                       }
                       cy={
                         hud.deliveryPhase === 'TO_DEPOT'
-                          ? 91
+                          ? (hud.mapDepotPos?.z ?? 91)
                           : hud.activeOrder.targetZ
                       }
-                      r={14}
+                      r={Math.max(11, realMapBounds.w * 0.02)}
                       fill={hud.deliveryPhase === 'TO_DEPOT' ? '#06b6d4' : '#ef4444'}
                       stroke="#ffffff"
-                      strokeWidth="3"
+                      strokeWidth={Math.max(2.6, realMapBounds.w * 0.004)}
                     />
                   )}
                   {hud.customWaypoint && !hud.activeOrder && (
                     <circle
                       cx={hud.customWaypoint.x}
                       cy={hud.customWaypoint.z}
-                      r={13}
+                      r={Math.max(11, realMapBounds.w * 0.018)}
                       fill="#38bdf8"
                       stroke="#ffffff"
-                      strokeWidth="3"
+                      strokeWidth={Math.max(2.6, realMapBounds.w * 0.004)}
                     />
                   )}
 
-                  {/* Player Position */}
-                  <circle
-                    cx={hud.playerPos.x}
-                    cy={hud.playerPos.z}
-                    r={11}
-                    fill="#facc15"
-                    stroke="#0f172a"
-                    strokeWidth="3"
-                  />
+                  {/* Player Heading Arrow (identical orientation to Minimap) */}
+                  {(() => {
+                    const deg = ((-Math.atan2(Math.sin(hud.playerPos.yaw), Math.cos(hud.playerPos.yaw)) + Math.PI) * 180) / Math.PI;
+                    const s = Math.max(1.6, realMapBounds.w / 460);
+                    return (
+                      <g transform={`translate(${hud.playerPos.x}, ${hud.playerPos.z}) rotate(${deg}) scale(${s})`}>
+                        <polygon
+                          points="0,-10 7.5,7.5 0,3.5 -7.5,7.5"
+                          fill="#facc15"
+                          stroke="#0f172a"
+                          strokeWidth="2.0"
+                        />
+                      </g>
+                    );
+                  })()}
                 </svg>
               </div>
 
-              {/* Legend & Quick GPS Shortcuts */}
+              {/* Legend & Quick GPS Shortcuts (real OSM POIs when Vista Alegre is active) */}
               <div className="grid grid-cols-2 gap-2 text-xs">
                 <button
                   type="button"
-                  onClick={() => onSetWaypoint(-120, 91, 'Depósito São Jorge')}
+                  onClick={() => {
+                    if (hasRealMap) {
+                      const dp = hud.mapDepotPos ?? findRealPoi('depot');
+                      if (dp) onSetWaypoint(dp.x, dp.z, 'Depósito Vista Alegre');
+                    } else {
+                      onSetWaypoint(-120, 91, 'Depósito São Jorge');
+                    }
+                  }}
                   className="p-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 flex items-center gap-2 text-left cursor-pointer"
                 >
                   <Navigation className="w-4 h-4 text-orange-400 shrink-0" />
@@ -623,7 +753,15 @@ export const SmartphoneOverlay: React.FC<SmartphoneOverlayProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onSetWaypoint(-24, 66, 'Posto PetroBrasil')}
+                  onClick={() => {
+                    if (hasRealMap) {
+                      const poi = findRealPoi('gas_station');
+                      const target = poi ?? hud.mapDepotPos;
+                      if (target) onSetWaypoint(target.x, target.z, poi?.name || 'Posto Vista Alegre');
+                    } else {
+                      onSetWaypoint(-24, 66, 'Posto PetroBrasil');
+                    }
+                  }}
                   className="p-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 flex items-center gap-2 text-left cursor-pointer"
                 >
                   <Fuel className="w-4 h-4 text-emerald-400 shrink-0" />
@@ -631,7 +769,15 @@ export const SmartphoneOverlay: React.FC<SmartphoneOverlayProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onSetWaypoint(-124, 164, 'Oficina do Beto')}
+                  onClick={() => {
+                    if (hasRealMap) {
+                      const poi = findRealPoi('workshop');
+                      const target = poi ?? hud.mapDepotPos;
+                      if (target) onSetWaypoint(target.x, target.z, poi?.name || 'Oficina Vista Alegre');
+                    } else {
+                      onSetWaypoint(-124, 164, 'Oficina do Beto');
+                    }
+                  }}
                   className="p-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 flex items-center gap-2 text-left cursor-pointer"
                 >
                   <Wrench className="w-4 h-4 text-amber-400 shrink-0" />
@@ -639,13 +785,26 @@ export const SmartphoneOverlay: React.FC<SmartphoneOverlayProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onSetWaypoint(184, 196, 'Atacadão do Gás')}
+                  onClick={() => {
+                    if (hasRealMap) {
+                      const poi = findRealPoi('wholesale');
+                      const target = poi ?? hud.mapDepotPos;
+                      if (target) onSetWaypoint(target.x, target.z, poi?.name || 'Atacadão Vista Alegre');
+                    } else {
+                      onSetWaypoint(184, 196, 'Atacadão do Gás');
+                    }
+                  }}
                   className="p-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 flex items-center gap-2 text-left cursor-pointer"
                 >
                   <ShoppingBag className="w-4 h-4 text-sky-400 shrink-0" />
                   <span>Atacadão (Envase)</span>
                 </button>
               </div>
+              {hasRealMap && (
+                <div className="text-[10px] text-slate-400 text-center">
+                  Vista Alegre • dados © OpenStreetMap
+                </div>
+              )}
             </div>
           )}
 

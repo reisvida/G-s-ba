@@ -6,7 +6,7 @@ import {
   OsmTreeTuple,
 } from './osmTypes';
 
-const LOCAL_STORAGE_KEY = 'vista_alegre_osm_cache_v2';
+const LOCAL_STORAGE_KEY = 'vista_alegre_osm_cache_v3';
 const CACHE_MAX_AGE_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
 
 // Vista Alegre, Barra Mansa / RJ
@@ -42,7 +42,7 @@ export interface LoadOsmResult {
 }
 
 interface CachedOsmEnvelope {
-  version: 2;
+  version: 3;
   savedAt: number;
   data: OsmCompactDataset;
 }
@@ -81,25 +81,25 @@ function estimateRoadWidth(tags: Record<string, string>): { width: number; lanes
   const highway = tags.highway || 'residential';
   const name = (tags.name || '').toLowerCase();
 
-  let width = 7.8;
-  if (Number.isFinite(parsedWidth) && parsedWidth >= 3.0 && parsedWidth <= 30) {
+  let width = 6.5; // realistic Brazilian residential street (6-7m)
+  if (Number.isFinite(parsedWidth) && parsedWidth >= 3.5 && parsedWidth <= 15.0) {
     width = parsedWidth;
   } else if (highway === 'primary' || highway === 'trunk' || name.includes('avenida')) {
-    width = 12.0;
+    width = 12.5; // avenue (12-14m)
   } else if (highway === 'secondary') {
-    width = 10.5;
+    width = 10.0; // collector/secondary (8-10m)
   } else if (highway === 'tertiary') {
-    width = 9.8;
+    width = 9.0; // collector (8-10m)
   } else if (highway === 'service' || highway === 'living_street') {
-    width = 5.6;
+    width = 4.8;
   } else if (highway === 'footway' || highway === 'path' || highway === 'steps' || highway === 'pedestrian') {
-    width = 3.2;
-  } else if (highway === 'unclassified') {
-    width = 7.2;
+    width = 2.8;
+  } else if (highway === 'unclassified' || highway === 'residential') {
+    width = 6.5;
   }
 
   const lanes =
-    Number.isFinite(parsedLanes) && parsedLanes >= 1 && parsedLanes <= 6
+    Number.isFinite(parsedLanes) && parsedLanes >= 1 && parsedLanes <= 4
       ? parsedLanes
       : width >= 11
         ? 2
@@ -169,8 +169,8 @@ function parseOverpassResponse(json: unknown): OsmCompactDataset | null {
 
       const parsedH = parseFloat(tags.height || '');
       const parsedL = parseInt(tags['building:levels'] || '', 10);
-      const height = Number.isFinite(parsedH) && parsedH > 1.8 && parsedH < 90 ? parsedH : 0;
-      const levels = Number.isFinite(parsedL) && parsedL >= 1 && parsedL <= 25 ? parsedL : 0;
+      const height = Number.isFinite(parsedH) && parsedH >= 2.6 && parsedH <= 21 ? parsedH : 0;
+      const levels = Number.isFinite(parsedL) && parsedL >= 1 && parsedL <= 7 ? parsedL : 0;
       const addrStreet = tags['addr:street']?.trim() || undefined;
       const addrHouseNumber = tags['addr:housenumber']?.trim() || undefined;
       buildings.push([height, levels, cleanPts, addrStreet, addrHouseNumber]);
@@ -239,7 +239,7 @@ function readFromLocalStorage(): OsmCompactDataset | null {
       parsed &&
       typeof parsed === 'object' &&
       'version' in parsed &&
-      parsed.version === 2 &&
+      parsed.version === 3 &&
       'data' in parsed
     ) {
       if (Date.now() - parsed.savedAt > CACHE_MAX_AGE_MS) {
@@ -257,7 +257,7 @@ function saveToLocalStorage(data: OsmCompactDataset): void {
   if (typeof window === 'undefined' || !window.localStorage) return;
   try {
     const envelope: CachedOsmEnvelope = {
-      version: 2,
+      version: 3,
       savedAt: Date.now(),
       data,
     };
@@ -276,6 +276,7 @@ function buildOverpassQuery(): string {
   way["highway"](${bbox});
   way["building"](${bbox});
   way["waterway"~"river|stream"](${bbox});
+  way["natural"="water"](${bbox});
   way["leisure"~"park|pitch|playground"](${bbox});
   way["landuse"~"grass|recreation_ground"](${bbox});
   way["natural"~"wood|scrub"](${bbox});
