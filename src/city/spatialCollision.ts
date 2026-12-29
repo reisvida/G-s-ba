@@ -820,7 +820,63 @@ export class RealCityCollisionSystem {
       }
       this.removedOverlapsCount += removed;
     }
+    this.grid.clear();
+    for (let i = 0; i < this.validBuildings.length; i++) {
+      this.insertIntoGrid(this.validBuildings[i]);
+    }
+    for (let i = 0; i < this.propColliders.length; i++) {
+      this.insertIntoGrid(this.propColliders[i]);
+    }
     return removed;
+  }
+
+  public propColliders: RealBuilding[] = [];
+
+  public registerPropCollider(
+    id: string,
+    centerX: number,
+    centerZ: number,
+    halfW: number,
+    halfD: number,
+    yaw: number,
+    groundY: number,
+    height = 2.0,
+  ): void {
+    const pts = buildObbCorners(centerX, centerZ, halfW, halfD, yaw);
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      if (pts[i][0] < minX) minX = pts[i][0];
+      if (pts[i][0] > maxX) maxX = pts[i][0];
+      if (pts[i][1] < minZ) minZ = pts[i][1];
+      if (pts[i][1] > maxZ) maxZ = pts[i][1];
+    }
+    const col: RealBuilding = {
+      id,
+      glbId: id,
+      filePath: '',
+      points: pts,
+      minX,
+      maxX,
+      minZ,
+      maxZ,
+      centerX,
+      centerZ,
+      width: halfW * 2,
+      depth: halfD * 2,
+      height,
+      baseY: groundY,
+      topY: groundY + height,
+      yaw,
+      scale: 1,
+      streetName: '',
+      doorNumber: 0,
+      isCommercial: false,
+    };
+    this.propColliders.push(col);
+    this.insertIntoGrid(col);
   }
 
   private cellKey(gx: number, gz: number): string {

@@ -487,15 +487,21 @@ export interface GlbInstancedCityHandle {
   dispose: () => void;
 }
 
+export interface BakeGlbGeometryOptions {
+  baseScale: number;
+  rotationY?: number;
+  centerXZ?: boolean;
+  useZeroDatumY?: boolean;
+}
+
 /**
  * Merges a loaded GLB scene into a single vertex-colored BufferGeometry:
- * - Preserves exact solid PBR material colors from each primitive (textures = 0 in all 23 CC0 models)
- * - Centers XZ at (0, 0), aligns Y to groundDatumY, rotates Math.PI around Y so front door faces +Z,
- *   and applies spec.baseScale so instance matrices only apply per-lot scale variation (0.93..1.07).
+ * - Preserves exact solid PBR material colors from each primitive
+ * - Optionally centers XZ at (0, 0), aligns Y to datumY, rotates around Y, and applies baseScale.
  */
-function bakeGlbToSingleGeometry(
+export function bakeGlbSceneToGeometry(
   gltf: GLTF,
-  spec: GlbBuildingSpec,
+  options: BakeGlbGeometryOptions,
 ): THREE.BufferGeometry | null {
   gltf.scene.updateMatrixWorld(true);
 
@@ -517,10 +523,14 @@ function bakeGlbToSingleGeometry(
 
   if (!hasMeshes || rawBox.isEmpty()) return null;
 
-  const centerX = (rawBox.min.x + rawBox.max.x) * 0.5;
-  const centerZ = (rawBox.min.z + rawBox.max.z) * 0.5;
-  const datumY = spec.id === 'casa_encosta' ? 0 : rawBox.min.y;
-  const s = spec.baseScale;
+  const centerXZ = options.centerXZ ?? true;
+  const centerX = centerXZ ? (rawBox.min.x + rawBox.max.x) * 0.5 : 0;
+  const centerZ = centerXZ ? (rawBox.min.z + rawBox.max.z) * 0.5 : 0;
+  const datumY = options.useZeroDatumY ? 0 : rawBox.min.y;
+  const s = options.baseScale;
+  const rotY = options.rotationY ?? Math.PI;
+  const cosY = Math.cos(rotY);
+  const sinY = Math.sin(rotY);
 
   const positions: number[] = [];
   const normals: number[] = [];
@@ -574,15 +584,18 @@ function bakeGlbToSingleGeometry(
       const end = Math.min(vertCount, grp.start + grp.count);
       for (let i = grp.start; i < end; i++) {
         vTmp.fromBufferAttribute(posAttr, i).applyMatrix4(mesh.matrixWorld);
-        // Center XZ, align ground datum, rotate 180 deg around Y (-Z -> +Z), apply baseScale
-        const x = -(vTmp.x - centerX) * s;
-        const y = (vTmp.y - datumY) * s;
-        const z = -(vTmp.z - centerZ) * s;
-        positions.push(x, y, z);
+        const lx = (vTmp.x - centerX) * s;
+        const ly = (vTmp.y - datumY) * s;
+        const lz = (vTmp.z - centerZ) * s;
+        const x = lx * cosY + lz * sinY;
+        const z = -lx * sinY + lz * cosY;
+        positions.push(x, ly, z);
 
         if (normAttr) {
           nTmp.fromBufferAttribute(normAttr, i).applyMatrix3(nMat).normalize();
-          normals.push(-nTmp.x, nTmp.y, -nTmp.z);
+          const rnx = nTmp.x * cosY + nTmp.z * sinY;
+          const rnz = -nTmp.x * sinY + nTmp.z * cosY;
+          normals.push(rnx, nTmp.y, rnz);
         } else {
           normals.push(0, 1, 0);
         }
@@ -608,6 +621,18 @@ function bakeGlbToSingleGeometry(
   merged.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
   merged.computeBoundingSphere();
   return merged;
+}
+
+function bakeGlbToSingleGeometry(
+  gltf: GLTF,
+  spec: GlbBuildingSpec,
+): THREE.BufferGeometry | null {
+  return bakeGlbSceneToGeometry(gltf, {
+    baseScale: spec.baseScale,
+    rotationY: Math.PI,
+    centerXZ: true,
+    useZeroDatumY: spec.id === 'casa_encosta',
+  });
 }
 
 async function fetchLocalGlbFallback(

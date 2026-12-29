@@ -2463,7 +2463,7 @@ export function buildOpenWorld(
     flatGround = false,
     heightFn?: (x: number, z: number) => number,
   ) => {
-    beaconGroup.visible = active;
+    beaconGroup.visible = active && proceduralCityVisible;
     gpsLine.visible = active;
     if (!active) {
       gpsGeo.setDrawRange(0, 0);
@@ -2840,21 +2840,23 @@ export function buildOpenWorld(
     const glowScale = cinematicEnabled ? 1.0 : 0.45;
     windowMat.emissiveIntensity = THREE.MathUtils.lerp(0.06, 1.35, nightFactor) * glowScale;
     streetLampMat.emissiveIntensity = THREE.MathUtils.lerp(0.1, 2.8, nightFactor) * glowScale;
-    lightPoolMat.opacity = cinematicEnabled
-      ? THREE.MathUtils.lerp(0.0, 0.56, nightFactor) + (isRaining ? 0.1 * nightFactor : 0)
-      : 0;
+    lightPoolMat.opacity =
+      proceduralCityVisible && cinematicEnabled
+        ? THREE.MathUtils.lerp(0.0, 0.56, nightFactor) + (isRaining ? 0.1 * nightFactor : 0)
+        : 0;
     reflectionStreakMat.opacity =
-      cinematicEnabled && isRaining
+      proceduralCityVisible && cinematicEnabled && isRaining
         ? THREE.MathUtils.lerp(0.16, 0.62, nightFactor)
-        : cinematicEnabled
+        : proceduralCityVisible && cinematicEnabled
           ? THREE.MathUtils.lerp(0.0, 0.18, nightFactor)
           : 0;
 
-    // Volumetric streetlamp cones (active at dusk/night or heavy rain)
-    const coneIntensity = volumetricEnabled && cinematicEnabled
-      ? Math.max(nightFactor * 0.22, isRaining ? 0.1 : 0)
-      : 0;
-    lampConeInst.visible = coneIntensity > 0.008;
+    // Volumetric streetlamp cones (active at dusk/night or heavy rain only in legacy procedural mode)
+    const coneIntensity =
+      proceduralCityVisible && volumetricEnabled && cinematicEnabled
+        ? Math.max(nightFactor * 0.22, isRaining ? 0.1 : 0)
+        : 0;
+    lampConeInst.visible = proceduralCityVisible && coneIntensity > 0.008;
     lampConeMat.uniforms.uOpacity.value = coneIntensity;
 
     // Update animated procedural buildings & traffic light signals
@@ -2970,6 +2972,7 @@ export function buildOpenWorld(
       sp.mesh.visible = visible;
     });
     if (!visible) {
+      beaconGroup.visible = false;
       lampConeInst.visible = false;
       lightPoolMat.opacity = 0;
       reflectionStreakMat.opacity = 0;

@@ -51,7 +51,6 @@ import {
   RADIO_STATIONS,
 } from './RadioCatalog';
 import {
-  applyP13CylinderPbr,
   applyVehicleDamageState,
   ArticulatedCharacter,
   createCustomerNpc,
@@ -744,12 +743,12 @@ export class GameEngine {
       initialTier === 'low' ? 1 : initialTier === 'medium' ? Math.min(4, maxAniso) : Math.min(8, maxAniso);
     this.textures = createProceduralTextures(initialAniso);
     this.world = buildOpenWorld(this.scene, this.textures);
-    applyP13CylinderPbr(this.textures);
+    // Keep procedural city hidden from frame 0 until Barra Mansa 3D mounts cleanly
+    this.world.setProceduralCityVisible(false, true);
 
     void this.textures.loadExternalPbrTextures(initialTier, initialAniso, (bundle) => {
       if (this.disposed) return;
       this.world.applyExternalPbrTextures(bundle);
-      applyP13CylinderPbr(this.textures);
     });
 
     // 6. Initialize State & Load Autosave if available
@@ -761,20 +760,30 @@ export class GameEngine {
     this.audio.setRadioStation(this.radioStationId);
     this.audio.setRadioSuspended(true);
 
-    // 7. Create Articulated Player, Customer NPC & Active Vehicle Mesh
+    // 7. Create Articulated Player, Customer NPC & Active Vehicle Mesh (GLB-only rigs; hide procedural rigs)
     this.playerChar = createPlayerCharacter();
+    this.playerChar.proceduralGroup.visible = false;
+    this.playerChar.carriedCylinder.clear();
+    this.playerChar.carriedCylinder.visible = false;
     this.scene.add(this.playerChar.root);
 
     this.customerNpc = createCustomerNpc();
+    this.customerNpc.proceduralGroup.visible = false;
     this.customerNpc.root.visible = false;
     this.scene.add(this.customerNpc.root);
 
     this.ensureVehicleMesh(this.activeVehicleId);
     this.syncVehicleVisuals();
 
-    // 8. Spawn AI Traffic, Pedestrians & Company Fleet
+    // 8. Spawn AI Traffic, Pedestrians & Company Fleet (hidden until/unless fallback mode)
     this.spawnTrafficAgents();
     this.spawnPedestrianAgents();
+    for (let i = 0; i < this.trafficAgents.length; i++) {
+      this.trafficAgents[i].mesh.visible = false;
+    }
+    for (let i = 0; i < this.pedestrians.length; i++) {
+      this.pedestrians[i].mesh.visible = false;
+    }
 
     // 9. Populate Initial Orders & Starter Mission
     this.refreshAvailableOrders();
@@ -1090,15 +1099,17 @@ export class GameEngine {
         this.scene.add(mgr.builtScene.rootGroup);
       }
 
-      // Rebuild collision broadphase & camera ray-march colliders strictly from visible real buildings
-      const realColliders: BuildingCollider[] = mgr
-        .getCollisionSystem()
-        .validBuildings.map((b: { minX: number; maxX: number; minZ: number; maxZ: number }) => ({
-          minX: b.minX,
-          maxX: b.maxX,
-          minZ: b.minZ,
-          maxZ: b.maxZ,
-        }));
+      // Rebuild collision broadphase & camera ray-march colliders from real GLB buildings & GLB obstacles
+      const realColSys = mgr.getCollisionSystem();
+      const realColliders: BuildingCollider[] = [
+        ...realColSys.validBuildings,
+        ...realColSys.propColliders,
+      ].map((b: { minX: number; maxX: number; minZ: number; maxZ: number }) => ({
+        minX: b.minX,
+        maxX: b.maxX,
+        minZ: b.minZ,
+        maxZ: b.maxZ,
+      }));
       this.world.colliders = realColliders;
       this.world.spatialGrid.rebuild(realColliders, []);
 
@@ -1187,33 +1198,75 @@ export class GameEngine {
     }
   }
 
+  private courierGlbApplied = false;
+
+  private tryAttachCourierGlb(): void {
+    if (this.courierGlbApplied) return;
+    const assetId = this.assetManager.isGlbReady('player_courier')
+      ? 'player_courier'
+      : this.assetManager.isGlbReady('char_worker_male')
+        ? 'char_worker_male'
+        : null;
+    if (!assetId) return;
+
+    const inst = this.assetManager.instantiate(assetId);
+    if (!inst) return;
+    this.playerChar.externalSlot.clear();
+    this.playerChar.externalSlot.add(inst.root);
+    this.playerChar.externalSlot.visible = true;
+    this.playerChar.proceduralGroup.visible = false;
+    this.courierMixer = inst.mixer;
+    this.courierActions = inst.actions;
+    this.courierGlbApplied = true;
+    this.playCourierClip(this.inVehicle ? 'dirigir' : 'idle', 0.1);
+  }
+
+  private applyGlbCylinders(): void {
+    if (!this.assetManager.isGlbReady('gas_cylinder_p13')) return;
+    if (!this.playerChar.carriedCylinder.userData.glbAttached) {
+      const cylInst = this.assetManager.instantiate('gas_cylinder_p13');
+      if (cylInst) {
+        this.playerChar.carriedCylinder.clear();
+        this.playerChar.carriedCylinder.add(cylInst.root);
+        this.playerChar.carriedCylinder.userData.glbAttached = true;
+      }
+    }
+    (Object.keys(this.vehicleMeshes) as VehicleTypeId[]).forEach((id) => {
+      const vInst = this.vehicleMeshes[id];
+      if (!vInst) return;
+      vInst.cylinderMeshes.forEach((cm) => {
+        if (cm.userData.glbAttached) return;
+        const cylInst = this.assetManager.instantiate('gas_cylinder_p13');
+        if (cylInst) {
+          cm.clear();
+          cm.add(cylInst.root);
+          cm.userData.glbAttached = true;
+        }
+      });
+    });
+  }
+
   private async preloadBlenderAssets(): Promise<void> {
-    const unsub = this.assetManager.onAssetLoaded(() => {
-      if (!this.disposed) {
+    const unsub = this.assetManager.onAssetLoaded((loadedId) => {
+      if (this.disposed) return;
+      if (loadedId === 'player_courier' || loadedId === 'char_worker_male') {
+        this.tryAttachCourierGlb();
+      } else if (loadedId === 'gas_cylinder_p13') {
+        this.applyGlbCylinders();
+      } else {
         this.kitSwapDirty = true;
       }
     });
 
-    const report = await this.assetManager.preloadAll((progress, loaded, total) => {
+    await this.assetManager.preloadAll((progress, loaded, total) => {
       if (this.disposed) return;
       this.callbacks.onAssetProgress?.(progress, loaded, total);
     });
     unsub();
     if (this.disposed) return;
 
-    if (report.loadedFromGlb.includes('player_courier')) {
-      const inst = this.assetManager.instantiate('player_courier');
-      if (inst) {
-        this.playerChar.externalSlot.clear();
-        this.playerChar.externalSlot.add(inst.root);
-        this.playerChar.externalSlot.visible = true;
-        this.playerChar.proceduralGroup.visible = false;
-        this.courierMixer = inst.mixer;
-        this.courierActions = inst.actions;
-        this.playCourierClip(this.inVehicle ? 'dirigir' : 'idle', 0.1);
-      }
-    }
-
+    this.tryAttachCourierGlb();
+    this.applyGlbCylinders();
     this.kitSwapDirty = true;
     this.processPendingKitSwaps(18);
   }
@@ -1492,15 +1545,28 @@ export class GameEngine {
     const keys = Object.keys(this.courierActions);
     if (keys.length === 0) return;
 
-    const targetKey = this.courierActions[preferred]
-      ? preferred
-      : this.courierActions['idle']
-        ? 'idle'
-        : keys[0];
+    const aliasMap: Record<string, string[]> = {
+      dirigir: ['dirigir', 'sitdown', 'idle'],
+      andar: ['andar', 'walk', 'run'],
+      correr: ['correr', 'run', 'walk'],
+      carregar: ['carregar', 'walk_carry', 'run_carry', 'pickup', 'walk'],
+      entregar: ['entregar', 'pickup', 'victory', 'idle'],
+      idle: ['idle', 'standup'],
+    };
+    const candidates = aliasMap[preferred] ?? [preferred, 'idle'];
+    let targetKey = keys[0];
+    for (let i = 0; i < candidates.length; i++) {
+      if (this.courierActions[candidates[i]]) {
+        targetKey = candidates[i];
+        break;
+      }
+    }
 
     if (this.activeCourierClip === targetKey) return;
     const nextAction = this.courierActions[targetKey];
     const prevAction = this.activeCourierClip ? this.courierActions[this.activeCourierClip] : null;
+    nextAction.enabled = true;
+    nextAction.setEffectiveWeight(1);
     nextAction.reset().fadeIn(fadeSec).play();
     if (prevAction && prevAction !== nextAction) {
       prevAction.fadeOut(fadeSec);
@@ -2037,9 +2103,23 @@ export class GameEngine {
   private ensureVehicleMesh(typeId: VehicleTypeId): VehicleInstance {
     if (!this.vehicleMeshes[typeId]) {
       const vState = this.ownedVehicles[typeId];
+      const spec = VEHICLE_SPECS[typeId];
       const inst = createVehicleMesh(typeId, vState.colorHex, vState.cargoLevel, this.textures);
+      // Clear procedural P13 cylinder children so only CC0 botijao_p13.glb renders when loaded
+      inst.cylinderMeshes.forEach((cm) => {
+        cm.clear();
+        cm.userData.glbAttached = false;
+      });
+      // Prevent flashing procedural 4-wheel car box before GLB finishes attaching
+      if (!spec.isMoto) {
+        inst.proceduralBodyGroup.visible = false;
+        inst.wheels.forEach((w) => {
+          w.visible = false;
+        });
+      }
       this.scene.add(inst.root);
       this.vehicleMeshes[typeId] = inst;
+      this.applyGlbCylinders();
       if (!this.tryAttachPlayerVehicleGlb(typeId)) {
         this.kitSwapDirty = true;
       }
@@ -5585,8 +5665,9 @@ export class GameEngine {
     const desiredId = PERSONAGEM_ASSET_IDS[Math.abs(hash) % PERSONAGEM_ASSET_IDS.length];
     if (this.activeCustomerGlbId === desiredId && this.customerMixer) return;
     if (!this.assetManager.isGlbReady(desiredId)) {
+      // Zero procedural fallback: keep customer invisible until CC0 GLB finishes loading
       this.customerNpc.externalSlot.visible = false;
-      this.customerNpc.proceduralGroup.visible = true;
+      this.customerNpc.proceduralGroup.visible = false;
       return;
     }
     const inst = this.assetManager.instantiate(desiredId);
@@ -5595,6 +5676,8 @@ export class GameEngine {
     this.customerNpc.externalSlot.add(inst.root);
     this.customerNpc.externalSlot.visible = true;
     this.customerNpc.proceduralGroup.visible = false;
+    this.customerNpc.propCash.visible = false;
+    this.customerNpc.propCard.visible = false;
     this.customerMixer = inst.mixer;
     this.customerActions = inst.actions;
     this.activeCustomerClip = '';

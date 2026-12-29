@@ -10,6 +10,10 @@ import {
   RealCustomerHouse,
   RealRoadSegment,
 } from './osmTypes';
+import {
+  buildRealCityGlbProps,
+  type RealCityGlbPropsHandle,
+} from './realCityGlbProps';
 import { RealRoadGraph } from './roadGraph';
 import { RealCityCollisionSystem } from './spatialCollision';
 import type { WorldPOI } from '../types/game';
@@ -19,8 +23,11 @@ export interface BuiltRealCityScene {
   roadsGroup: THREE.Group;
   buildingsGroup: THREE.Group;
   areasGroup: THREE.Group;
-  treesMesh: THREE.InstancedMesh;
+  propsGroup: THREE.Group;
   treePositions: [number, number][];
+  parkedVehiclesCount: number;
+  lampsCount: number;
+  furnitureCount: number;
   relocatedPropsCount: number;
   customers: RealCustomerHouse[];
   reachableCustomersCount: number;
@@ -955,186 +962,9 @@ export async function buildRealCityScene(
     }
   });
 
-  // --- 4. URBAN TREES (Low-poly instanced + short-radius & count-capped culling) ---
-  const treePositions: [number, number][] = [];
-  const treeGrid = new Map<string, [number, number][]>();
-  let relocatedPropsCount = 0;
-
-  const tryAddTree = (tx: number, tz: number) => {
-    if (tx < bounds.minX + 20 || tx > bounds.maxX - 20 || tz < bounds.minZ + 20 || tz > bounds.maxZ - 20) return;
-    if (
-      !isClearOfAllRoads(tx, tz, 2.2) ||
-      collisionSystem.checkCircle(tx, tz, 2.2) ||
-      collisionSystem.isInsideRiverWater(tx, tz)
-    ) {
-      relocatedPropsCount++;
-      return;
-    }
-    const gx = Math.floor(tx / 16);
-    const gz = Math.floor(tz / 16);
-    for (let dx = -1; dx <= 1; dx++) {
-      for (let dz = -1; dz <= 1; dz++) {
-        const list = treeGrid.get(`${gx + dx}_${gz + dz}`);
-        if (!list) continue;
-        for (let i = 0; i < list.length; i++) {
-          if (Math.hypot(list[i][0] - tx, list[i][1] - tz) < 10.0) return;
-        }
-      }
-    }
-    const pt: [number, number] = [Number(tx.toFixed(1)), Number(tz.toFixed(1))];
-    treePositions.push(pt);
-    const k = `${gx}_${gz}`;
-    let arr = treeGrid.get(k);
-    if (!arr) {
-      arr = [];
-      treeGrid.set(k, arr);
-    }
-    arr.push(pt);
-  };
-
-  (dataset.trees ?? []).forEach(([x, z]) => tryAddTree(x, z));
-  dataset.areas
-    .filter((a) => a[0] === 'park' || a[0] === 'wood' || a[0] === 'scrub')
-    .forEach((a) => {
-      for (let i = 0; i < a[2].length; i += 2) {
-        tryAddTree(a[2][i][0], a[2][i][1]);
-      }
-    });
-
-  roadGraph.mainSegments
-    .filter((s) => !s.isBridge && s.width >= 10 && s.length >= 26)
-    .forEach((s, idx) => {
-      if (idx % 6 !== 0) return;
-      const dx = s.x2 - s.x1;
-      const dz = s.z2 - s.z1;
-      const len = Math.hypot(dx, dz) || 1;
-      const nx = -dz / len;
-      const nz = dx / len;
-      const offset = s.width * 0.5 + 3.4;
-      const mx = (s.x1 + s.x2) * 0.5;
-      const mz = (s.z1 + s.z2) * 0.5;
-      tryAddTree(mx + nx * offset, mz + nz * offset);
-    });
-
-  const treeTrunkNonIdx = new THREE.CylinderGeometry(0.10, 0.16, 2.2, 5).toNonIndexed();
-  treeTrunkNonIdx.translate(0, 1.1, 0);
-  const treeCrownLowerNonIdx = new THREE.IcosahedronGeometry(1.12, 0).toNonIndexed();
-  treeCrownLowerNonIdx.scale(1.06, 0.82, 1.06);
-  treeCrownLowerNonIdx.translate(0, 2.75, 0);
-  const treeCrownUpperNonIdx = new THREE.IcosahedronGeometry(0.74, 0).toNonIndexed();
-  treeCrownUpperNonIdx.scale(1.04, 0.85, 1.04);
-  treeCrownUpperNonIdx.translate(0.12, 3.45, -0.08);
-
-  const trunkArr = Array.from(treeTrunkNonIdx.attributes.position.array);
-  const crownLowArr = Array.from(treeCrownLowerNonIdx.attributes.position.array);
-  const crownUpArr = Array.from(treeCrownUpperNonIdx.attributes.position.array);
-  const trunkVerts = trunkArr.length / 3;
-  const crownLowVerts = crownLowArr.length / 3;
-  const crownUpVerts = crownUpArr.length / 3;
-
-  const treeColors = new Float32Array((trunkVerts + crownLowVerts + crownUpVerts) * 3);
-  for (let i = 0; i < trunkVerts; i++) {
-    treeColors[i * 3] = 0.39;
-    treeColors[i * 3 + 1] = 0.26;
-    treeColors[i * 3 + 2] = 0.16;
-  }
-  for (let i = trunkVerts; i < trunkVerts + crownLowVerts; i++) {
-    treeColors[i * 3] = 0.2;
-    treeColors[i * 3 + 1] = 0.48;
-    treeColors[i * 3 + 2] = 0.19;
-  }
-  for (let i = trunkVerts + crownLowVerts; i < trunkVerts + crownLowVerts + crownUpVerts; i++) {
-    treeColors[i * 3] = 0.26;
-    treeColors[i * 3 + 1] = 0.56;
-    treeColors[i * 3 + 2] = 0.22;
-  }
-
-  const combinedTreeGeo = new THREE.BufferGeometry();
-  combinedTreeGeo.setAttribute(
-    'position',
-    new THREE.Float32BufferAttribute([...trunkArr, ...crownLowArr, ...crownUpArr], 3),
-  );
-  combinedTreeGeo.setAttribute('color', new THREE.BufferAttribute(treeColors, 3));
-  combinedTreeGeo.computeVertexNormals();
-  treeTrunkNonIdx.dispose();
-  treeCrownLowerNonIdx.dispose();
-  treeCrownUpperNonIdx.dispose();
-
-  const treeMat = new THREE.MeshLambertMaterial({
-    vertexColors: true,
-  });
-  disposableGeos.push(combinedTreeGeo);
-  disposableMats.push(treeMat);
-
-  const treeTotal = treePositions.length;
-  const treeYArr = new Float32Array(treeTotal);
-  const treeScaleArr = new Float32Array(treeTotal);
-  const treeRotArr = new Float32Array(treeTotal);
-  for (let i = 0; i < treeTotal; i++) {
-    const [tx, tz] = treePositions[i];
-    treeYArr[i] = elevation.sampleTerrainY(tx, tz) - 0.15;
-    treeScaleArr[i] = 0.78 + ((i * 17) % 8) * 0.05;
-    treeRotArr[i] = ((i * 73) % 360) * (Math.PI / 180);
-  }
-
-  const MAX_TREE_INSTANCES = 260;
-  const treePoolCapacity = Math.max(1, Math.min(MAX_TREE_INSTANCES, treeTotal));
-  const treesMesh = new THREE.InstancedMesh(combinedTreeGeo, treeMat, treePoolCapacity);
-  treesMesh.castShadow = false;
-  treesMesh.receiveShadow = false;
-  treesMesh.frustumCulled = false;
-  const dummy = new THREE.Object3D();
-  treesMesh.count = 0;
-  rootGroup.add(treesMesh);
-
-  let lastTreePx = NaN;
-  let lastTreePz = NaN;
-  let lastTreeRad = -1;
-  let lastTreeCap = -1;
-  const updateVisibleTrees = (px: number, pz: number, radius: number, maxCap: number) => {
-    const cap = Math.min(treePoolCapacity, Math.max(0, maxCap));
-    if (treeTotal === 0 || cap === 0) {
-      treesMesh.count = 0;
-      return;
-    }
-    if (
-      radius === lastTreeRad &&
-      cap === lastTreeCap &&
-      Math.hypot(px - lastTreePx, pz - lastTreePz) < 14
-    ) {
-      return;
-    }
-    lastTreePx = px;
-    lastTreePz = pz;
-    lastTreeRad = radius;
-    lastTreeCap = cap;
-
-    const rSq = radius * radius;
-    let count = 0;
-    for (let i = 0; i < treeTotal; i++) {
-      const [tx, tz] = treePositions[i];
-      const dx = tx - px;
-      const dz = tz - pz;
-      if (dx * dx + dz * dz > rSq) continue;
-      dummy.position.set(tx, treeYArr[i], tz);
-      const sc = treeScaleArr[i];
-      dummy.scale.set(sc, sc, sc);
-      dummy.rotation.y = treeRotArr[i];
-      dummy.updateMatrix();
-      treesMesh.setMatrixAt(count++, dummy.matrix);
-      if (count >= cap) break;
-    }
-    treesMesh.count = count;
-    treesMesh.instanceMatrix.needsUpdate = true;
-  };
-
-  // --- 5. DEPÓSITO SÃO JORGE (VISTA ALEGRE) & VALIDATED SPAWN ---
+  // --- 4. DEPÓSITO SÃO JORGE (VISTA ALEGRE) & VALIDATED SPAWN (ZERO PROCEDURAL MARKERS) ---
   const clearSpawn = roadGraph.findClearRoadSpawn(1.7, 3.0, (x, z, r) => {
-    if (collisionSystem.checkCircle(x, z, r) || collisionSystem.isInsideRiverWater(x, z)) return true;
-    for (let i = 0; i < treePositions.length; i++) {
-      if (Math.hypot(treePositions[i][0] - x, treePositions[i][1] - z) < r + 1.4) return true;
-    }
-    return false;
+    return collisionSystem.checkCircle(x, z, r) || collisionSystem.isInsideRiverWater(x, z);
   });
 
   const depotPos = {
@@ -1148,54 +978,7 @@ export async function buildRealCityScene(
   // Guarantee zero buildings overlap the final validated spawn radius
   collisionSystem.pruneClearanceZone(spawnPos.x, spawnPos.z, 13.5);
 
-  const depotY = getSurfaceY(depotPos.x, depotPos.z);
-  const depotMarkerGroup = new THREE.Group();
-  depotMarkerGroup.position.set(depotPos.x, depotY + 0.06, depotPos.z);
-
-  const ringGeo = new THREE.RingGeometry(1.38, 1.72, 24);
-  const ringMat = new THREE.MeshBasicMaterial({
-    color: 0x0ea5e9,
-    transparent: true,
-    opacity: 0.68,
-    side: THREE.DoubleSide,
-    depthWrite: false,
-  });
-  const bayRing = new THREE.Mesh(ringGeo, ringMat);
-  bayRing.rotation.x = -Math.PI / 2;
-  depotMarkerGroup.add(bayRing);
-  disposableGeos.push(ringGeo);
-  disposableMats.push(ringMat);
-
-  const rightX = Math.cos(depotPos.yaw);
-  const rightZ = -Math.sin(depotPos.yaw);
-  const candDist = clearSpawn.width * 0.5 + 2.4;
-  for (const side of [1, -1]) {
-    const tx = depotPos.x + rightX * candDist * side;
-    const tz = depotPos.z + rightZ * candDist * side;
-    if (isClearOfAllRoads(tx, tz, 0.5) && !collisionSystem.checkCircle(tx, tz, 0.9)) {
-      const signY = elevation.sampleTerrainY(tx, tz) - depotY;
-      const poleGeo = new THREE.CylinderGeometry(0.06, 0.08, 2.3, 6);
-      const poleMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.5, metalness: 0.4 });
-      const pole = new THREE.Mesh(poleGeo, poleMat);
-      pole.position.set(tx - depotPos.x, signY + 1.15, tz - depotPos.z);
-      depotMarkerGroup.add(pole);
-
-      const plaqueGeo = new THREE.BoxGeometry(1.15, 0.42, 0.14);
-      const plaqueMat = new THREE.MeshStandardMaterial({ color: 0xea580c, roughness: 0.45 });
-      const plaque = new THREE.Mesh(plaqueGeo, plaqueMat);
-      plaque.position.set(tx - depotPos.x, signY + 2.35, tz - depotPos.z);
-      plaque.rotation.y = depotPos.yaw;
-      depotMarkerGroup.add(plaque);
-      disposableGeos.push(poleGeo, plaqueGeo);
-      disposableMats.push(poleMat, plaqueMat);
-      break;
-    } else {
-      relocatedPropsCount++;
-    }
-  }
-  rootGroup.add(depotMarkerGroup);
-
-  // --- 6. REAL POIs ACROSS VISTA ALEGRE & CENTRO BARRA MANSA ---
+  // --- 5. REAL POIs ACROSS VISTA ALEGRE & CENTRO BARRA MANSA (HUD/MINIMAP ONLY, NO RING MESHES) ---
   const findNearestMainPoint = (pattern: string, fallbackX: number, fallbackZ: number) => {
     const seg = roadGraph.mainSegments.find((s) =>
       s.name.toLowerCase().includes(pattern.toLowerCase()),
@@ -1263,30 +1046,7 @@ export async function buildRealCityScene(
     },
   ];
 
-  const poiRingGeo = new THREE.RingGeometry(1.5, 1.85, 24);
-  disposableGeos.push(poiRingGeo);
-  [
-    { pt: gasPt, color: 0x22c55e },
-    { pt: centroGasPt, color: 0x22c55e },
-    { pt: workshopPt, color: 0xeab308 },
-    { pt: wholesalePt, color: 0x3b82f6 },
-  ].forEach(({ pt, color }) => {
-    const py = getSurfaceY(pt.x, pt.z) + 0.05;
-    const mat = new THREE.MeshBasicMaterial({
-      color,
-      transparent: true,
-      opacity: 0.65,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    const ring = new THREE.Mesh(poiRingGeo, mat);
-    ring.rotation.x = -Math.PI / 2;
-    ring.position.set(pt.x, py, pt.z);
-    rootGroup.add(ring);
-    disposableMats.push(mat);
-  });
-
-  // --- 7. REAL CUSTOMER DELIVERY HOUSES (Curbside drop points clear of GLB bodies) ---
+  // --- 6. REAL CUSTOMER DELIVERY HOUSES (Curbside drop points clear of GLB bodies) ---
   const validBuildings = collisionSystem.validBuildings;
   const depotNode = roadGraph.getNearestNode(depotPos.x, depotPos.z, true);
   const osmPois = dataset.pois ?? [];
@@ -1375,9 +1135,23 @@ export async function buildRealCityScene(
     });
   });
 
+  // --- 7. MOUNT 100% CC0 GLB PROPS, TREES, PARKED CARS & DEPOT (ZERO PROCEDURAL PROPS!) ---
+  const glbProps: RealCityGlbPropsHandle = await buildRealCityGlbProps({
+    dataset,
+    roadGraph,
+    collisionSystem,
+    elevation,
+    bounds,
+    spawnPos: { ...spawnPos, width: clearSpawn.width },
+    customers,
+    isClearOfAllRoads,
+    sharedLoader: sharedGlbLoader,
+  });
+  rootGroup.add(glbProps.group);
+
   // --- 8. MOUNT 100% CC0 GLB HOUSES & SHOPS (ZERO BOX FALLBACK!) ---
   const glbLibrary: GlbInstancedCityHandle = await buildGlbInstancedCity(
-    validBuildings,
+    collisionSystem.validBuildings,
     sharedGlbLoader,
   );
   buildingsGroup.add(glbLibrary.group);
@@ -1389,7 +1163,7 @@ export async function buildRealCityScene(
     2.0,
   );
   console.log(
-    `[RealCityDiagnostics] glbBuildings=${validBuildings.length} glbProtos=${glbLibrary.loadedPrototypeIds.length} failed=${glbLibrary.failedPrototypeIds.length} nearCorridor(<2m)=${corridorDiag.buildingsNearCorridor} spawnNearestBldg=${corridorDiag.spawnNearestBldgDist}m chunks=${chunkRefs.length} bridges=${roadGraph.bridgeSegments.length} elev=${elevation.source} trees=${treePositions.length}`,
+    `[RealCityDiagnostics] glbBuildings=${collisionSystem.validBuildings.length} glbProtos=${glbLibrary.loadedPrototypeIds.length} failed=${glbLibrary.failedPrototypeIds.length} glbPropModels=${glbProps.loadedPropModels.length} treesGLB=${glbProps.treePositions.length} lampsGLB=${glbProps.lampsCount} parkedCarsGLB=${glbProps.parkedVehiclesCount} furnitureGLB=${glbProps.furnitureCount} nearCorridor(<2m)=${corridorDiag.buildingsNearCorridor} spawnNearestBldg=${corridorDiag.spawnNearestBldgDist}m chunks=${chunkRefs.length} bridges=${roadGraph.bridgeSegments.length} elev=${elevation.source}`,
   );
 
   let visibleChunks = chunkRefs.length;
@@ -1435,11 +1209,22 @@ export async function buildRealCityScene(
     builtSceneRef.visibleGlbInstances = visibleGlbInstances;
 
     updateLocalTerrain(px, pz);
-    updateVisibleTrees(px, pz, treeRadius, maxTrees);
+    glbProps.updateVisible(
+      px,
+      pz,
+      treeRadius,
+      maxTrees,
+      maxBuildings,
+      camPosX,
+      camPosZ,
+      camFwdX,
+      camFwdZ,
+    );
   };
 
   const dispose = () => {
     glbLibrary.dispose();
+    glbProps.dispose();
     for (let i = 0; i < disposableGeos.length; i++) {
       disposableGeos[i].dispose();
     }
@@ -1449,24 +1234,27 @@ export async function buildRealCityScene(
     for (let i = 0; i < disposableTexs.length; i++) {
       disposableTexs[i].dispose();
     }
-    treesMesh.dispose();
   };
 
   const drawCallsEstimate =
     Math.min(8, chunkRefs.length) * 2 +
     Math.min(18, glbLibrary.loadedPrototypeIds.length) +
+    glbProps.loadedPropModels.length +
     (waterPositions.length > 0 ? 1 : 0) +
     (parkPositions.length > 0 ? 1 : 0) +
-    5;
+    2;
 
   const builtSceneRef: BuiltRealCityScene = {
     rootGroup,
     roadsGroup,
     buildingsGroup,
     areasGroup,
-    treesMesh,
-    treePositions,
-    relocatedPropsCount,
+    propsGroup: glbProps.group,
+    treePositions: glbProps.treePositions,
+    parkedVehiclesCount: glbProps.parkedVehiclesCount,
+    lampsCount: glbProps.lampsCount,
+    furnitureCount: glbProps.furnitureCount,
+    relocatedPropsCount: glbProps.relocatedCount,
     customers,
     reachableCustomersCount: customers.length,
     totalCandidateCustomersCount: sampledCandidates.length,

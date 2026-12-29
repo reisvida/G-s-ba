@@ -38,7 +38,14 @@ export type ModelAssetId =
   | 'prop_cone'
   | 'prop_crate';
 
-export type KitCategory = 'residencial' | 'ruas' | 'comercial' | 'veiculos';
+export type KitCategory =
+  | 'residencial'
+  | 'ruas'
+  | 'comercial'
+  | 'veiculos'
+  | 'vegetacao'
+  | 'mobiliario'
+  | 'props';
 
 export type KitAssetId =
   // residencial (19)
@@ -83,13 +90,30 @@ export type KitAssetId =
   | 'kit_ruas_transicao_asfalto_terra'
   | 'kit_ruas_trilho_curva'
   | 'kit_ruas_trilho_reta'
-  // comercial (4)
+  // comercial (5)
+  | 'kit_com_estacao_gas'
   | 'kit_com_loja_esquina'
   | 'kit_com_loja_simples'
   | 'kit_com_mercado'
   | 'kit_com_posto_combustivel'
-  // veiculos (2)
+  // vegetacao (3)
+  | 'kit_veg_ipe_amarelo'
+  | 'kit_veg_araucaria'
+  | 'kit_veg_buriti'
+  // mobiliario (6)
+  | 'kit_mob_poste_luz'
+  | 'kit_mob_banco_praca'
+  | 'kit_mob_ponto_onibus'
+  | 'kit_mob_placa_pare'
+  | 'kit_mob_lixeira'
+  | 'kit_mob_hidrante'
+  // props (2)
+  | 'kit_prop_botijao_p13'
+  | 'kit_prop_cone_transito'
+  // veiculos (4)
   | 'kit_vei_carro'
+  | 'kit_vei_taxi'
+  | 'kit_vei_carro_eletrico'
   | 'kit_vei_caminhao';
 
 export type RallyVehicleAssetId =
@@ -273,10 +297,11 @@ export const MODEL_ASSET_MANIFEST: ModelAssetManifestEntry[] = [
   },
   {
     id: 'gas_cylinder_p13',
-    label: 'Botijão P13',
-    path: '/assets/models/gas_cylinder_p13.glb',
+    label: 'Botijão P13 (CC0 GLB)',
+    path: '/assets/models/props/botijao_p13.glb',
+    remoteUrl: 'https://raw.githubusercontent.com/kayquer/kit-props-brasil-lowpoly/main/models/rua/botijao.glb',
     priority: 'high',
-    scale: 1.0,
+    scale: 1.88,
     groundOffsetY: 0,
     rotationY: 0,
     castShadow: true,
@@ -317,36 +342,39 @@ export const MODEL_ASSET_MANIFEST: ModelAssetManifestEntry[] = [
   },
   {
     id: 'street_lamp',
-    label: 'Poste de Iluminação',
-    path: '/assets/models/street_lamp.glb',
+    label: 'Poste de Iluminação (CC0 GLB)',
+    path: '/assets/models/mobiliario/poste_luz.glb',
+    remoteUrl: `${KIT_REMOTE_BASE_URL}/mobiliario/poste_luz.glb`,
     priority: 'low',
-    scale: 1.0,
+    scale: 3.2,
     groundOffsetY: 0,
     rotationY: 0,
-    castShadow: true,
-    receiveShadow: true,
+    castShadow: false,
+    receiveShadow: false,
   },
   {
     id: 'tree_urban',
-    label: 'Árvore Urbana',
-    path: '/assets/models/tree_urban.glb',
+    label: 'Árvore Urbana Ipê (CC0 GLB)',
+    path: '/assets/models/vegetacao/ipe_amarelo.glb',
+    remoteUrl: `${KIT_REMOTE_BASE_URL}/vegetacao/ipe_amarelo.glb`,
     priority: 'low',
-    scale: 1.0,
+    scale: 3.4,
     groundOffsetY: 0,
     rotationY: 0,
-    castShadow: true,
-    receiveShadow: true,
+    castShadow: false,
+    receiveShadow: false,
   },
   {
     id: 'prop_cone',
-    label: 'Cone de Trânsito',
-    path: '/assets/models/prop_cone.glb',
+    label: 'Cone de Trânsito (CC0 GLB)',
+    path: '/assets/models/props/cone_transito.glb',
+    remoteUrl: 'https://raw.githubusercontent.com/kayquer/kit-props-brasil-lowpoly/main/models/rua/cone_transito.glb',
     priority: 'low',
-    scale: 1.0,
+    scale: 2.7,
     groundOffsetY: 0,
     rotationY: 0,
-    castShadow: true,
-    receiveShadow: true,
+    castShadow: false,
+    receiveShadow: false,
   },
   {
     id: 'prop_crate',
@@ -435,20 +463,64 @@ export const MODEL_ASSET_MANIFEST: ModelAssetManifestEntry[] = [
   quaterniusCharEntry('char_casual2_male', 'Casual2_Male', 'Pedestre Urbano Masculino (CC0)', 0.545, 'normal'),
   quaterniusCharEntry('char_casual2_female', 'Casual2_Female', 'Pedestre Urbana Feminina (CC0)', 0.515, 'normal'),
   quaterniusCharEntry('char_casual3_male', 'Casual3_Male', 'Pedestre Esportivo Masculino (CC0)', 0.555, 'normal'),
-  quaterniusCharEntry('char_worker_male', 'Worker_Male', 'Trabalhador Masculino (CC0)', 0.54, 'normal'),
+  quaterniusCharEntry('char_worker_male', 'Worker_Male', 'Trabalhador Masculino (CC0)', 0.54, 'high'),
   quaterniusCharEntry('char_worker_female', 'Worker_Female', 'Trabalhadora Feminina (CC0)', 0.495, 'normal'),
   quaterniusCharEntry('char_oldclassy_female', 'OldClassy_Female', 'Senhora Elegante (CC0)', 0.45, 'normal'),
 
-  // === CC0 Kit Cidade Lowpoly (46 GLBs) ===
-  // Veículos (2) — High Priority
-  kitEntry('kit_vei_carro', 'veiculos', 'carro', 'Carro de Tráfego (CC0)', 4.3, 'normal'),
-  kitEntry('kit_vei_caminhao', 'veiculos', 'caminhao', 'Caminhão de Tráfego (CC0)', 4.6, 'high'),
+  // === CC0 Kit Cidade Lowpoly (56 GLBs) ===
+  // Veículos (4) — High Priority
+  kitEntry('kit_vei_carro', 'veiculos', 'carro', 'Carro de Tráfego (CC0)', 4.1, 'normal'),
+  kitEntry('kit_vei_taxi', 'veiculos', 'taxi', 'Táxi Urbano (CC0)', 4.1, 'normal'),
+  kitEntry('kit_vei_carro_eletrico', 'veiculos', 'carro_eletrico', 'Carro Compacto (CC0)', 4.1, 'normal'),
+  kitEntry('kit_vei_caminhao', 'veiculos', 'caminhao', 'Caminhão de Tráfego (CC0)', 4.4, 'high'),
 
-  // Comercial (4) — High Priority
+  // Comercial & Depósito (5) — High Priority
+  kitEntry('kit_com_estacao_gas', 'comercial', 'estacao_gas', 'Depósito Distribuidora de Gás (CC0)', 2.8, 'high'),
   kitEntry('kit_com_loja_esquina', 'comercial', 'loja_esquina', 'Loja de Esquina (CC0)', 5.8, 'high'),
   kitEntry('kit_com_loja_simples', 'comercial', 'loja_simples', 'Loja Simples (CC0)', 5.8, 'high'),
   kitEntry('kit_com_mercado', 'comercial', 'mercado', 'Mercado (CC0)', 6.0, 'high'),
   kitEntry('kit_com_posto_combustivel', 'comercial', 'posto_combustivel', 'Posto de Combustível (CC0)', 6.8, 'high'),
+
+  // Vegetação Brasileira (3)
+  kitEntry('kit_veg_ipe_amarelo', 'vegetacao', 'ipe_amarelo', 'Ipê Amarelo (CC0)', 3.4, 'normal'),
+  kitEntry('kit_veg_araucaria', 'vegetacao', 'araucaria', 'Araucária (CC0)', 3.5, 'normal'),
+  kitEntry('kit_veg_buriti', 'vegetacao', 'buriti', 'Palmeira Buriti (CC0)', 3.2, 'normal'),
+
+  // Mobiliário Urbano (6)
+  kitEntry('kit_mob_poste_luz', 'mobiliario', 'poste_luz', 'Poste de Iluminação (CC0)', 3.2, 'normal'),
+  kitEntry('kit_mob_banco_praca', 'mobiliario', 'banco_praca', 'Banco de Praça (CC0)', 2.3, 'normal'),
+  kitEntry('kit_mob_ponto_onibus', 'mobiliario', 'ponto_onibus', 'Ponto de Ônibus (CC0)', 2.9, 'normal'),
+  kitEntry('kit_mob_placa_pare', 'mobiliario', 'placa_pare', 'Placa PARE (CC0)', 2.7, 'normal'),
+  kitEntry('kit_mob_lixeira', 'mobiliario', 'lixeira', 'Lixeira Urbana (CC0)', 2.1, 'low'),
+  kitEntry('kit_mob_hidrante', 'mobiliario', 'hidrante', 'Hidrante (CC0)', 2.5, 'low'),
+
+  // Props Brasileiros (2)
+  {
+    id: 'kit_prop_botijao_p13',
+    label: 'Botijão P13 (CC0)',
+    kitCategory: 'props',
+    path: '/assets/models/props/botijao_p13.glb',
+    remoteUrl: 'https://raw.githubusercontent.com/kayquer/kit-props-brasil-lowpoly/main/models/rua/botijao.glb',
+    priority: 'high',
+    scale: 1.88,
+    groundOffsetY: 0,
+    rotationY: 0,
+    castShadow: true,
+    receiveShadow: true,
+  },
+  {
+    id: 'kit_prop_cone_transito',
+    label: 'Cone de Trânsito (CC0)',
+    kitCategory: 'props',
+    path: '/assets/models/props/cone_transito.glb',
+    remoteUrl: 'https://raw.githubusercontent.com/kayquer/kit-props-brasil-lowpoly/main/models/rua/cone_transito.glb',
+    priority: 'normal',
+    scale: 2.7,
+    groundOffsetY: 0,
+    rotationY: 0,
+    castShadow: false,
+    receiveShadow: true,
+  },
 
   // Residencial (19) — Core houses first
   kitEntry('kit_res_casa_simples', 'residencial', 'casa_simples', 'Casa Simples (CC0)', 5.4, 'high'),
