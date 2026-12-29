@@ -133,7 +133,7 @@ export const SmartphoneOverlay: React.FC<SmartphoneOverlayProps> = ({
     const pad = 28;
     const rawW = maxX - minX + pad * 2;
     const rawH = maxZ - minZ + pad * 2;
-    const side = Math.max(240, Math.min(1260, Math.max(rawW, rawH)));
+    const side = Math.max(240, Math.min(4800, Math.max(rawW, rawH)));
     const cx = (minX + maxX) * 0.5;
     const cz = (minZ + maxZ) * 0.5;
     return {
@@ -554,7 +554,7 @@ export const SmartphoneOverlay: React.FC<SmartphoneOverlayProps> = ({
                         fontWeight="800"
                         opacity="0.82"
                       >
-                        VISTA ALEGRE · N ↑
+                        BARRA MANSA · N ↑
                       </text>
                     </>
                   ) : (

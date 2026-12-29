@@ -122,11 +122,20 @@ export const GameHud: React.FC<GameHudProps> = ({
             />
             {hud.realCityActive ? (
               <div className="mt-0.5 px-1.5 py-0.5 rounded bg-slate-950/80 border border-white/10 text-[8.5px] text-slate-300 whitespace-nowrap leading-none">
-                Vista Alegre • dados © OpenStreetMap
+                Barra Mansa • © OpenStreetMap
               </div>
             ) : hud.realCityStatus === 'loading' ? (
-              <div className="mt-0.5 px-1.5 py-0.5 rounded bg-sky-950/85 border border-sky-400/35 text-[8.5px] text-sky-200 whitespace-nowrap leading-none">
-                Carregando Vista Alegre…
+              <div className="mt-0.5 w-full max-w-[132px] px-1.5 py-1 rounded bg-slate-950/90 border border-sky-400/40 shadow">
+                <div className="flex items-center justify-between gap-1 text-[8px] text-sky-200 leading-none">
+                  <span className="truncate">{hud.realCityProgress?.label ?? 'Carregando Barra Mansa…'}</span>
+                  <span className="font-mono-tabular shrink-0">{hud.realCityProgress?.pct ?? 10}%</span>
+                </div>
+                <div className="w-full h-1 rounded-full bg-slate-800 mt-1 overflow-hidden">
+                  <div
+                    className="h-full bg-sky-400 transition-all duration-200"
+                    style={{ width: `${Math.max(6, Math.min(100, hud.realCityProgress?.pct ?? 10))}%` }}
+                  />
+                </div>
               </div>
             ) : null}
           </div>
@@ -654,6 +663,8 @@ export const GameHud: React.FC<GameHudProps> = ({
           <div>Prédios: {hud.debugInfo.buildingsLoaded} (rem: {hud.debugInfo.buildingsRemoved}) · Ruas: {hud.debugInfo.roadSegments}</div>
           <div>Árvores: {hud.debugInfo.treesCount} (props reloc: {hud.debugInfo.relocatedProps}) · Hora: {hud.debugInfo.gameTime}</div>
           <div>Corredor(&lt;2m): {hud.debugInfo.buildingsNearCorridor ?? 0} · Prédio+próx: {(hud.debugInfo.spawnNearestBldgDist ?? 0).toFixed(1)}m · Chunks: {hud.debugInfo.visibleChunks ?? 0}/{hud.debugInfo.totalChunks ?? 0}</div>
+          <div>Cota: {(hud.debugInfo.elevationMeters ?? 0).toFixed(1)}m · Rio: {hud.debugInfo.distRiverMeters ?? 999}m · Pontes: {hud.debugInfo.bridgesCount ?? 0} ({hud.debugInfo.elevationSource ?? 'flat'})</div>
+          <div>Modo: {hud.debugInfo.qualityMode ?? 'Média'} · Raio: {hud.debugInfo.chunkRadiusMeters ?? 225}m</div>
         </div>
       )}
     </div>

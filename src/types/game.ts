@@ -229,6 +229,7 @@ export interface DeliveryOrder {
   distanceMeters: number;
   unlockLevel: number;
   isNarrowAlley?: boolean;
+  crossesBridge?: boolean;
 }
 
 export interface EmployeeDriver {
@@ -659,6 +660,7 @@ export interface HudSnapshot {
   currentStreetName: string;
   realCityActive?: boolean;
   realCityStatus?: 'loading' | 'real' | 'fallback';
+  realCityProgress?: { pct: number; label: string } | null;
   autopilotActive?: boolean;
   routeWaypoints?: { x: number; z: number }[];
   mapRoads?: {
@@ -687,6 +689,12 @@ export interface HudSnapshot {
     visibleChunks: number;
     totalChunks: number;
     gameTime: string;
+    elevationMeters?: number;
+    distRiverMeters?: number;
+    bridgesCount?: number;
+    elevationSource?: string;
+    qualityMode?: 'Alta' | 'Média' | 'Econômica';
+    chunkRadiusMeters?: number;
   };
   inVehicle: boolean;
   activeVehicleId: VehicleTypeId;

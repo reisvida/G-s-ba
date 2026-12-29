@@ -74,8 +74,9 @@ export interface BuiltWorld {
     active: boolean,
     routePoints?: [number, number][],
     flatGround?: boolean,
+    heightFn?: (x: number, z: number) => number,
   ) => void;
-  setProceduralCityVisible: (visible: boolean) => void;
+  setProceduralCityVisible: (visible: boolean, hideFallbackGround?: boolean) => void;
   updateWeatherVisuals: (
     isRaining: boolean,
     nightFactor: number,
@@ -2460,6 +2461,7 @@ export function buildOpenWorld(
     active: boolean,
     routePoints?: [number, number][],
     flatGround = false,
+    heightFn?: (x: number, z: number) => number,
   ) => {
     beaconGroup.visible = active;
     gpsLine.visible = active;
@@ -2468,7 +2470,7 @@ export function buildOpenWorld(
       return;
     }
 
-    const ty = flatGround ? 0.1 : groundHeightAt(toX, toZ);
+    const ty = heightFn ? heightFn(toX, toZ) : flatGround ? 0.1 : groundHeightAt(toX, toZ);
     beaconGroup.position.set(toX, ty, toZ);
 
     const rawPts: [number, number][] =
@@ -2479,16 +2481,31 @@ export function buildOpenWorld(
             [toX, toZ],
           ];
 
+    // Subdivide segments > 14m so 3D GPS ribbon drapes smoothly over hills and bridge decks
+    const densePts: [number, number][] = [rawPts[0]];
+    for (let i = 0; i < rawPts.length - 1; i++) {
+      const ax = rawPts[i][0];
+      const az = rawPts[i][1];
+      const bx = rawPts[i + 1][0];
+      const bz = rawPts[i + 1][1];
+      const segLen = Math.hypot(bx - ax, bz - az);
+      const steps = Math.max(1, Math.min(18, Math.ceil(segLen / 14)));
+      for (let s = 1; s <= steps; s++) {
+        const t = s / steps;
+        densePts.push([ax + (bx - ax) * t, az + (bz - az) * t]);
+      }
+    }
+
     // Simplify/subsample polyline to fit MAX_GPS_SEGMENTS + 1 vertices cleanly
     const sampled: [number, number][] = [];
-    if (rawPts.length <= MAX_GPS_SEGMENTS + 1) {
-      for (let i = 0; i < rawPts.length; i++) {
-        sampled.push(rawPts[i]);
+    if (densePts.length <= MAX_GPS_SEGMENTS + 1) {
+      for (let i = 0; i < densePts.length; i++) {
+        sampled.push(densePts[i]);
       }
     } else {
       for (let i = 0; i <= MAX_GPS_SEGMENTS; i++) {
-        const idx = Math.round((i / MAX_GPS_SEGMENTS) * (rawPts.length - 1));
-        sampled.push(rawPts[idx]);
+        const idx = Math.round((i / MAX_GPS_SEGMENTS) * (densePts.length - 1));
+        sampled.push(densePts[idx]);
       }
     }
 
@@ -2500,7 +2517,7 @@ export function buildOpenWorld(
 
     const pos = gpsGeo.attributes.position as THREE.BufferAttribute;
     const uvAttr = gpsGeo.attributes.uv as THREE.BufferAttribute;
-    const halfWidth = flatGround ? 0.30 : 0.32;
+    const halfWidth = flatGround || heightFn ? 0.34 : 0.32;
     let arcLen = 0;
     for (let i = 0; i <= segCount; i++) {
       const [cx, cz] = sampled[i];
@@ -2516,7 +2533,8 @@ export function buildOpenWorld(
       dz /= len;
       const nx = -dz * halfWidth;
       const nz = dx * halfWidth;
-      const cy = (flatGround ? 0.085 : groundHeightAt(cx, cz)) + 0.16;
+      const baseH = heightFn ? heightFn(cx, cz) : flatGround ? 0.085 : groundHeightAt(cx, cz);
+      const cy = baseH + 0.16;
       pos.setXYZ(i * 2, cx - nx, cy, cz - nz);
       pos.setXYZ(i * 2 + 1, cx + nx, cy, cz + nz);
       const vCoord = arcLen / 3.4;
@@ -2935,10 +2953,14 @@ export function buildOpenWorld(
   });
   let proceduralCityVisible = true;
 
-  const setProceduralCityVisible = (visible: boolean) => {
+  const setProceduralCityVisible = (visible: boolean, hideFallbackGround = false) => {
     proceduralCityVisible = visible;
     terrainMesh.visible = visible;
-    realGroundMesh.visible = !visible;
+    realGroundMesh.visible = !visible && !hideFallbackGround;
+    dynamicProps.setVisible(visible);
+    for (let i = 0; i < kitSlots.length; i++) {
+      kitSlots[i].rootGroup.visible = visible;
+    }
     for (let i = 0; i < proceduralCityObjects.length; i++) {
       const obj = proceduralCityObjects[i];
       if (!obj || keepAlwaysVisible.has(obj)) continue;

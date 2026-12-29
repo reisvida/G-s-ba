@@ -138,14 +138,14 @@ export function createCinematicEnvironment(
       cool: [0.38, 0.68, 1.28],
     },
     rain: {
-      top: 0x2b3645,
-      mid: 0x4f6073,
-      horizon: 0x7a8899,
-      ground: 0x141920,
-      sun: [1.15, 1.2, 1.3],
-      sunPos: [18, 30, 14],
-      warm: [0.95, 0.78, 0.56],
-      cool: [0.52, 0.66, 0.82],
+      top: 0x94a6b8,
+      mid: 0xb0c0d0,
+      horizon: 0xc8d5e2,
+      ground: 0x3d4852,
+      sun: [1.35, 1.38, 1.42],
+      sunPos: [18, 38, 14],
+      warm: [1.10, 1.05, 0.98],
+      cool: [0.82, 0.90, 1.02],
     },
   };
   const pal = palettes[regime];

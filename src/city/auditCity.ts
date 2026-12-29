@@ -92,14 +92,11 @@ export function runCityAudit(
   };
 
   const testAvenueRoute = (targetStreetPattern: string, label: string) => {
-    // Pick a segment inside playable bounds
     const seg =
       roadGraph.mainSegments.find(
         (s) =>
           s.name.toLowerCase().includes(targetStreetPattern.toLowerCase()) &&
-          Math.hypot(s.x1, s.z1) > 25 &&
-          Math.abs(s.x1) < 480 &&
-          Math.abs(s.z1) < 480,
+          Math.hypot(s.x1, s.z1) > 25,
       ) ??
       roadGraph.mainSegments.find((s) =>
         s.name.toLowerCase().includes(targetStreetPattern.toLowerCase()),
@@ -133,13 +130,13 @@ export function runCityAudit(
   };
 
   const toNw = testQuadrantRoute(-280, -280, 'Noroeste');
-  const toNe = testQuadrantRoute(280, -280, 'Nordeste');
-  const toSw = testQuadrantRoute(-280, 280, 'Sudoeste');
-  const toSe = testQuadrantRoute(280, 280, 'Sudeste');
+  const toNe = testQuadrantRoute(480, -200, 'Nordeste');
+  const toSw = testQuadrantRoute(-280, 650, 'Sudoeste');
+  const toSe = testQuadrantRoute(1550, 2450, 'Centro BM');
 
   const toCristiano = testAvenueRoute('Cristiano', 'Av. Cristiano dos Reis Meirelles Filho');
   const toBeiraRio = testAvenueRoute('Beira Rio', 'Av. Beira Rio');
-  const toTancredo = testAvenueRoute('Tancredo', 'Av. Presidente Tancredo Neves');
+  const toTancredo = testAvenueRoute('Joaquim Leite', 'Av. Joaquim Leite (Centro BM)');
 
   // 3. Simulated Delivery Test
   const customer = city?.customers[0] ?? {
@@ -163,7 +160,7 @@ export function runCityAudit(
   const custDistToRoad = simCustNode
     ? Math.hypot(simCustNode.x - customer.dropX, simCustNode.z - customer.dropZ)
     : 999;
-  const dropAccessible = custDistToRoad <= 28 && !collisionSystem.checkCircle(customer.dropX, customer.dropZ, 1.0);
+  const dropAccessible = custDistToRoad <= 34 && !collisionSystem.checkCircle(customer.dropX, customer.dropZ, 1.0);
 
   if (isRealLoaded && (!simPath.length || !dropAccessible)) {
     warnings.push(`Entrega simulada falhou para ${customer.address}`);
@@ -182,10 +179,10 @@ export function runCityAudit(
   const drawCalls = rendererInfo?.calls ?? 21;
   const triangles = rendererInfo?.triangles ?? 0;
   const estimatedFps = rendererInfo?.fps ?? 60;
-  const drawCallsTargetMet = drawCalls < 300;
+  const drawCallsTargetMet = drawCalls < 200;
 
   if (!drawCallsTargetMet) {
-    warnings.push(`Draw calls (${drawCalls}) acima da meta (<300).`);
+    warnings.push(`Draw calls (${drawCalls}) acima da meta (<200).`);
   }
 
   const result: CityAuditResult = {

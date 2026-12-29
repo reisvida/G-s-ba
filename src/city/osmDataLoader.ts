@@ -1,20 +1,34 @@
+import { idbGet, idbSet } from './cityCacheDb';
+import {
+  BARRA_MANSA_COS_LAT,
+  BARRA_MANSA_ORIGIN_LAT,
+  BARRA_MANSA_ORIGIN_LON,
+} from './elevationLoader';
 import {
   OsmAreaTuple,
   OsmBuildingTuple,
   OsmCompactDataset,
+  OsmPoiTuple,
   OsmRoadTuple,
   OsmTreeTuple,
 } from './osmTypes';
 
-const LOCAL_STORAGE_KEY = 'vista_alegre_osm_cache_v3';
+const IDB_CACHE_KEY = 'barra_mansa_osm_cache_v4';
+const LOCAL_STORAGE_FALLBACK_KEY = 'barra_mansa_osm_meta_v4';
 const CACHE_MAX_AGE_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
 
-// Vista Alegre, Barra Mansa / RJ
-export const VISTA_ALEGRE_CENTER_LAT = -22.5102986;
-export const VISTA_ALEGRE_CENTER_LON = -44.1957236;
-export const VISTA_ALEGRE_BBOX: [number, number, number, number] = [
-  -22.5148, -44.2007, -22.5058, -44.1907,
+// Origin anchored at Vista Alegre, Barra Mansa / RJ so spawn sits near (0,0)
+export const VISTA_ALEGRE_CENTER_LAT = BARRA_MANSA_ORIGIN_LAT;
+export const VISTA_ALEGRE_CENTER_LON = BARRA_MANSA_ORIGIN_LON;
+
+// Expanded ~3.6km x 4.1km bbox covering Vista Alegre + Boa Sorte + Ano Bom + Rio Paraíba do Sul & Pontes + Centro de Barra Mansa
+export const BARRA_MANSA_BBOX: [number, number, number, number] = [
+  -22.5440, // South (Centro de Barra Mansa & Rio Paraíba do Sul)
+  -44.2030, // West (Vista Alegre oeste)
+  -22.5070, // North (Vista Alegre norte)
+  -44.1680, // East (Centro / Ano Bom)
 ];
+export const VISTA_ALEGRE_BBOX = BARRA_MANSA_BBOX;
 
 const OVERPASS_ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
@@ -22,7 +36,7 @@ const OVERPASS_ENDPOINTS = [
   'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
 ];
 
-const OVERPASS_WAVE_TIMEOUT_MS = 20000;
+const OVERPASS_WAVE_TIMEOUT_MS = 26000;
 
 export type OsmLoadSource =
   | 'overpass'
@@ -42,7 +56,7 @@ export interface LoadOsmResult {
 }
 
 interface CachedOsmEnvelope {
-  version: 3;
+  version: 4;
   savedAt: number;
   data: OsmCompactDataset;
 }
@@ -68,11 +82,22 @@ type OverpassElement =
   | OverpassWayElement
   | { type: string; id: number; tags?: Record<string, string> };
 
-function projectLatLon(lat: number, lon: number): [number, number] {
-  const cosLat = Math.cos((VISTA_ALEGRE_CENTER_LAT * Math.PI) / 180);
-  const x = (lon - VISTA_ALEGRE_CENTER_LON) * 111320 * cosLat;
-  const z = -(lat - VISTA_ALEGRE_CENTER_LAT) * 110540;
+export function projectLatLon(lat: number, lon: number): [number, number] {
+  const x = (lon - BARRA_MANSA_ORIGIN_LON) * 111320 * BARRA_MANSA_COS_LAT;
+  const z = -(lat - BARRA_MANSA_ORIGIN_LAT) * 110540;
   return [Number(x.toFixed(2)), Number(z.toFixed(2))];
+}
+
+function getWorldBboxBounds(): { minX: number; maxX: number; minZ: number; maxZ: number } {
+  const [s, w, n, e] = BARRA_MANSA_BBOX;
+  const [minX, minZ] = projectLatLon(n, w);
+  const [maxX, maxZ] = projectLatLon(s, e);
+  return {
+    minX: Math.round(minX),
+    maxX: Math.round(maxX),
+    minZ: Math.round(minZ),
+    maxZ: Math.round(maxZ),
+  };
 }
 
 function estimateRoadWidth(tags: Record<string, string>): { width: number; lanes: number } {
@@ -81,15 +106,15 @@ function estimateRoadWidth(tags: Record<string, string>): { width: number; lanes
   const highway = tags.highway || 'residential';
   const name = (tags.name || '').toLowerCase();
 
-  let width = 6.5; // realistic Brazilian residential street (6-7m)
-  if (Number.isFinite(parsedWidth) && parsedWidth >= 3.5 && parsedWidth <= 15.0) {
+  let width = 6.5;
+  if (Number.isFinite(parsedWidth) && parsedWidth >= 3.5 && parsedWidth <= 16.0) {
     width = parsedWidth;
-  } else if (highway === 'primary' || highway === 'trunk' || name.includes('avenida')) {
-    width = 12.5; // avenue (12-14m)
+  } else if (highway === 'primary' || highway === 'trunk' || highway === 'motorway' || name.includes('avenida')) {
+    width = 12.5;
   } else if (highway === 'secondary') {
-    width = 10.0; // collector/secondary (8-10m)
+    width = 10.0;
   } else if (highway === 'tertiary') {
-    width = 9.0; // collector (8-10m)
+    width = 9.0;
   } else if (highway === 'service' || highway === 'living_street') {
     width = 4.8;
   } else if (highway === 'footway' || highway === 'path' || highway === 'steps' || highway === 'pedestrian') {
@@ -117,6 +142,7 @@ function parseOverpassResponse(json: unknown): OsmCompactDataset | null {
   const buildings: OsmBuildingTuple[] = [];
   const areas: OsmAreaTuple[] = [];
   const trees: OsmTreeTuple[] = [];
+  const pois: OsmPoiTuple[] = [];
 
   for (let i = 0; i < elements.length; i++) {
     const el = elements[i];
@@ -125,6 +151,10 @@ function parseOverpassResponse(json: unknown): OsmCompactDataset | null {
     if (el.type === 'node' && 'lat' in el && 'lon' in el) {
       if (el.tags?.natural === 'tree') {
         trees.push(projectLatLon(el.lat, el.lon));
+      } else if (el.tags?.name && (el.tags.shop || el.tags.amenity)) {
+        const [px, pz] = projectLatLon(el.lat, el.lon);
+        const cat = el.tags.shop || el.tags.amenity || 'comercio';
+        pois.push([el.tags.name.trim(), cat, px, pz]);
       }
       continue;
     }
@@ -148,13 +178,19 @@ function parseOverpassResponse(json: unknown): OsmCompactDataset | null {
         'residential',
         'living_street',
         'service',
+        'motorway_link',
+        'trunk_link',
         'primary_link',
         'secondary_link',
         'tertiary_link',
       ].includes(hw);
       if (isVehicleRoad) {
         const { width, lanes } = estimateRoadWidth(tags);
-        roads.push([tags.name || '', hw, width, lanes, pts]);
+        const isBridge =
+          Boolean(tags.bridge && tags.bridge !== 'no' && tags.bridge !== 'false') ||
+          (tags.name || '').toLowerCase().includes('ponte') ||
+          (tags.name || '').toLowerCase().includes('viaduto');
+        roads.push([tags.name || '', hw, width, lanes, pts, isBridge]);
       }
       continue;
     }
@@ -169,16 +205,55 @@ function parseOverpassResponse(json: unknown): OsmCompactDataset | null {
 
       const parsedH = parseFloat(tags.height || '');
       const parsedL = parseInt(tags['building:levels'] || '', 10);
-      const height = Number.isFinite(parsedH) && parsedH >= 2.6 && parsedH <= 21 ? parsedH : 0;
-      const levels = Number.isFinite(parsedL) && parsedL >= 1 && parsedL <= 7 ? parsedL : 0;
+      const height = Number.isFinite(parsedH) && parsedH >= 2.6 && parsedH <= 36 ? parsedH : 0;
+      const levels = Number.isFinite(parsedL) && parsedL >= 1 && parsedL <= 12 ? parsedL : 0;
       const addrStreet = tags['addr:street']?.trim() || undefined;
       const addrHouseNumber = tags['addr:housenumber']?.trim() || undefined;
       buildings.push([height, levels, cleanPts, addrStreet, addrHouseNumber]);
+
+      if (tags.name && (tags.shop || tags.amenity)) {
+        let cx = 0;
+        let cz = 0;
+        for (let p = 0; p < cleanPts.length; p++) {
+          cx += cleanPts[p][0];
+          cz += cleanPts[p][1];
+        }
+        pois.push([
+          tags.name.trim(),
+          tags.shop || tags.amenity || 'comercio',
+          Number((cx / cleanPts.length).toFixed(1)),
+          Number((cz / cleanPts.length).toFixed(1)),
+        ]);
+      }
       continue;
     }
 
-    if (tags.waterway === 'river' || tags.waterway === 'stream' || tags.natural === 'water') {
-      areas.push(['river', tags.name || 'Rio', pts]);
+    if (
+      tags.waterway === 'river' ||
+      tags.waterway === 'riverbank' ||
+      tags.waterway === 'stream' ||
+      tags.waterway === 'canal' ||
+      tags.natural === 'water'
+    ) {
+      const lowerName = (tags.name || '').toLowerCase();
+      const isClosed =
+        pts.length >= 4 &&
+        Math.hypot(pts[0][0] - pts[pts.length - 1][0], pts[0][1] - pts[pts.length - 1][1]) < 3.0;
+      if (isClosed && (tags.natural === 'water' || tags.waterway === 'riverbank')) {
+        areas.push(['water', tags.name || 'Rio Paraíba do Sul', pts.slice(0, -1), 0]);
+      } else {
+        const defaultW =
+          tags.waterway === 'river'
+            ? lowerName.includes('paraíba') || lowerName.includes('paraiba')
+              ? 64
+              : 24
+            : tags.waterway === 'canal'
+              ? 14
+              : 10;
+        const parsedW = parseFloat(tags.width || '');
+        const riverW = Number.isFinite(parsedW) && parsedW >= 4 && parsedW <= 120 ? parsedW : defaultW;
+        areas.push(['river', tags.name || 'Rio', pts, riverW]);
+      }
       continue;
     }
 
@@ -201,17 +276,19 @@ function parseOverpassResponse(json: unknown): OsmCompactDataset | null {
 
   return {
     meta: {
-      center: [VISTA_ALEGRE_CENTER_LAT, VISTA_ALEGRE_CENTER_LON],
-      bbox: VISTA_ALEGRE_BBOX,
-      area: 'Vista Alegre, Barra Mansa - RJ',
+      center: [BARRA_MANSA_ORIGIN_LAT, BARRA_MANSA_ORIGIN_LON],
+      bbox: BARRA_MANSA_BBOX,
+      area: 'Barra Mansa & Vista Alegre, RJ',
       attribution: '© OpenStreetMap contributors · ODbL',
       source: 'Overpass API',
       date: new Date().toISOString().slice(0, 10),
+      bounds: getWorldBboxBounds(),
     },
     roads,
     buildings,
     areas,
     trees,
+    pois,
   };
 }
 
@@ -226,61 +303,25 @@ export function isValidOsmDataset(obj: unknown): obj is OsmCompactDataset {
     return false;
   }
   const namedRoadsCount = candidate.roads.filter((r) => Boolean(r[0] && r[0].trim().length > 1)).length;
-  return candidate.roads.length >= 18 && namedRoadsCount >= 5 && candidate.buildings.length >= 40;
-}
-
-function readFromLocalStorage(): OsmCompactDataset | null {
-  if (typeof window === 'undefined' || !window.localStorage) return null;
-  try {
-    const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as CachedOsmEnvelope | OsmCompactDataset;
-    if (
-      parsed &&
-      typeof parsed === 'object' &&
-      'version' in parsed &&
-      parsed.version === 3 &&
-      'data' in parsed
-    ) {
-      if (Date.now() - parsed.savedAt > CACHE_MAX_AGE_MS) {
-        return null;
-      }
-      return isValidOsmDataset(parsed.data) ? parsed.data : null;
-    }
-    return isValidOsmDataset(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function saveToLocalStorage(data: OsmCompactDataset): void {
-  if (typeof window === 'undefined' || !window.localStorage) return;
-  try {
-    const envelope: CachedOsmEnvelope = {
-      version: 3,
-      savedAt: Date.now(),
-      data,
-    };
-    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(envelope));
-  } catch {
-    // Ignore storage quota exceeded errors
-  }
+  return candidate.roads.length >= 40 && namedRoadsCount >= 12 && candidate.buildings.length >= 80;
 }
 
 function buildOverpassQuery(): string {
-  const [s, w, n, e] = VISTA_ALEGRE_BBOX;
+  const [s, w, n, e] = BARRA_MANSA_BBOX;
   const bbox = `${s},${w},${n},${e}`;
   return `
-[out:json][timeout:18];
+[out:json][timeout:24];
 (
   way["highway"](${bbox});
   way["building"](${bbox});
-  way["waterway"~"river|stream"](${bbox});
+  way["waterway"~"river|riverbank|stream|canal"](${bbox});
   way["natural"="water"](${bbox});
   way["leisure"~"park|pitch|playground"](${bbox});
   way["landuse"~"grass|recreation_ground"](${bbox});
   way["natural"~"wood|scrub"](${bbox});
   node["natural"="tree"](${bbox});
+  node["name"]["shop"](${bbox});
+  node["name"]["amenity"~"restaurant|bakery|cafe|pharmacy|fuel|supermarket|car_repair"](${bbox});
 );
 out tags geom;
 `.trim();
@@ -353,37 +394,61 @@ function raceOverpassEndpoints(query: string, timeoutMs: number): Promise<OsmCom
 }
 
 /**
- * Synchronous cache-only check (no embedded JSON, never throws or blocks).
+ * Synchronous memory-only check (IndexedDB reads are async).
  */
 export function loadVistaAlegreOsmSync(): LoadOsmResult {
   if (memoryCache) {
     return { data: memoryCache, source: memorySource || 'cache' };
   }
-
-  const cached = readFromLocalStorage();
-  if (cached) {
-    memoryCache = cached;
-    memorySource = 'cache';
-    return { data: cached, source: 'cache' };
-  }
-
-  return { data: null, source: 'fallback_procedural', error: 'Cache OSM vazio — aguardando fetch Overpass.' };
+  return { data: null, source: 'fallback_procedural', error: 'Cache OSM em memória vazio.' };
 }
 
 /**
- * Async loader with NO embedded dataset:
- * memory cache -> versioned localStorage cache -> parallel race of Overpass mirrors (~20s) + 1 auto-retry.
+ * Async loader with IndexedDB versioned cache + Overpass mirror race + retry.
+ * Cleanly falls back to procedural city if network fails.
  */
-export async function loadVistaAlegreOsmData(): Promise<LoadOsmResult> {
+export async function loadVistaAlegreOsmData(
+  onProgress?: (pct: number, label: string) => void,
+): Promise<LoadOsmResult> {
   if (memoryCache) {
+    onProgress?.(44, 'Mapa OSM em memória pronto');
     return { data: memoryCache, source: memorySource || 'cache' };
   }
 
-  const cached = readFromLocalStorage();
-  if (cached) {
-    memoryCache = cached;
+  onProgress?.(10, 'Verificando cache local de Barra Mansa…');
+  const cachedEnvelope = await idbGet<CachedOsmEnvelope>(IDB_CACHE_KEY);
+  if (
+    cachedEnvelope &&
+    cachedEnvelope.version === 4 &&
+    Date.now() - cachedEnvelope.savedAt < CACHE_MAX_AGE_MS &&
+    isValidOsmDataset(cachedEnvelope.data)
+  ) {
+    memoryCache = cachedEnvelope.data;
     memorySource = 'cache';
-    return { data: cached, source: 'cache' };
+    onProgress?.(44, 'Mapa de Barra Mansa carregado do cache');
+    return { data: cachedEnvelope.data, source: 'cache' };
+  }
+
+  // Fallback check if small dataset happened to fit in localStorage
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      const lsRaw = localStorage.getItem(LOCAL_STORAGE_FALLBACK_KEY);
+      if (lsRaw) {
+        const parsed = JSON.parse(lsRaw) as CachedOsmEnvelope;
+        if (
+          parsed?.version === 4 &&
+          Date.now() - parsed.savedAt < CACHE_MAX_AGE_MS &&
+          isValidOsmDataset(parsed.data)
+        ) {
+          memoryCache = parsed.data;
+          memorySource = 'cache';
+          onProgress?.(44, 'Mapa carregado do cache');
+          return { data: parsed.data, source: 'cache' };
+        }
+      }
+    } catch {
+      // ignore
+    }
   }
 
   if (typeof window === 'undefined' || typeof fetch === 'undefined') {
@@ -392,15 +457,27 @@ export async function loadVistaAlegreOsmData(): Promise<LoadOsmResult> {
 
   const query = buildOverpassQuery();
   for (let attempt = 0; attempt < 2; attempt++) {
+    onProgress?.(
+      attempt === 0 ? 18 : 30,
+      attempt === 0
+        ? 'Baixando Barra Mansa e Vista Alegre (OSM)…'
+        : 'Tentando servidor espelho OpenStreetMap…',
+    );
     const dataset = await raceOverpassEndpoints(query, OVERPASS_WAVE_TIMEOUT_MS);
     if (dataset) {
       memoryCache = dataset;
       memorySource = 'overpass';
-      saveToLocalStorage(dataset);
+      onProgress?.(44, 'Salvando mapa em cache local…');
+      const envelope: CachedOsmEnvelope = {
+        version: 4,
+        savedAt: Date.now(),
+        data: dataset,
+      };
+      void idbSet(IDB_CACHE_KEY, envelope);
       return { data: dataset, source: 'overpass' };
     }
     if (attempt === 0) {
-      await new Promise((r) => window.setTimeout(r, 900));
+      await new Promise((r) => window.setTimeout(r, 850));
     }
   }
 

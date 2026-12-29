@@ -326,6 +326,10 @@ export class DynamicPropManager {
     return bumps;
   }
 
+  public setVisible(visible: boolean): void {
+    this.group.visible = visible;
+  }
+
   public update(dt: number): void {
     let dirtyCones = false;
     let dirtyCrates = false;

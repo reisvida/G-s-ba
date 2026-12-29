@@ -370,6 +370,7 @@ export class GameEngine {
   private realCityManager: any = null;
   private realCityActive = false;
   private realCityStatus: 'loading' | 'real' | 'fallback' = 'loading';
+  private realCityProgress: { pct: number; label: string } | null = null;
   private autopilotActive = false;
   private debugHudEnabled = false;
   private realCityLoadTimer: number | null = null;
@@ -383,12 +384,19 @@ export class GameEngine {
   private lastSceneDrawCalls = 0;
   private lastSceneTriangles = 0;
   private bypassPostProcess = false;
-  private lowFpsStreak = 0;
-  private highFpsStreak = 0;
+  private isMobileViewport = false;
+  private adaptiveForcedLow = false;
+  private perfWindowTime = 0;
+  private perfWindowFrames = 0;
+  private lowPerfStreak = 0;
+  private highPerfStreak = 0;
+  private lastVehicleCullX = 0;
+  private lastVehicleCullZ = 0;
   private autopilotStats = {
     started: false,
     startTime: 0,
     streets: new Set<string>(),
+    crossedBridge: false,
     collisions: 0,
     stuckEvents: 0,
     fpsSum: 0,
@@ -651,7 +659,8 @@ export class GameEngine {
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.12;
     this.renderer.info.autoReset = false;
-    const maxDpr = Math.max(window.innerWidth, window.innerHeight) >= 960 ? 1.25 : 1.5;
+    this.isMobileViewport = this.detectMobileViewport();
+    const maxDpr = this.isMobileViewport ? 1.15 : Math.max(window.innerWidth, window.innerHeight) >= 960 ? 1.25 : 1.5;
     this.renderer.setPixelRatio(
       this.isSoftwareGl ? 0.7 : Math.min(window.devicePixelRatio || 1, maxDpr),
     );
@@ -840,11 +849,30 @@ export class GameEngine {
   }
 
   private surfaceY(x: number, z: number): number {
-    return this.realCityActive ? 0.06 : groundHeightAt(x, z);
+    if (this.realCityActive && this.realCityManager?.getSurfaceY) {
+      return this.realCityManager.getSurfaceY(x, z);
+    }
+    return groundHeightAt(x, z);
+  }
+
+  private getActiveWorldBounds(): { minX: number; maxX: number; minZ: number; maxZ: number } {
+    if (this.realCityActive && this.realCityManager?.getWorldBounds) {
+      const b = this.realCityManager.getWorldBounds();
+      return {
+        minX: b.minX + 18,
+        maxX: b.maxX - 18,
+        minZ: b.minZ + 18,
+        maxZ: b.maxZ - 18,
+      };
+    }
+    const h = WORLD_HALF_SIZE - 12;
+    return { minX: -h, maxX: h, minZ: -h, maxZ: h };
   }
 
   private getActiveDepotPos(): { x: number; z: number; yaw: number; streetName: string } {
     if (this.realCityActive && this.realCityManager) {
+      const sp = this.realCityManager.getSpawnPos?.();
+      if (sp) return sp;
       const dp = this.realCityManager.getDepotPos?.();
       if (dp) return dp;
     }
@@ -886,14 +914,14 @@ export class GameEngine {
     toX: number,
     toZ: number,
     forceRefresh = false,
-  ): { points: [number, number][]; lengthMeters: number } {
+  ): { points: [number, number][]; lengthMeters: number; crossesBridge?: boolean } {
     const key = `${Math.round(toX)},${Math.round(toZ)},${this.realCityActive ? 'r' : 'p'}`;
     const moved = Math.hypot(fromX - this.lastRouteFromX, fromZ - this.lastRouteFromZ);
     if (!forceRefresh && key === this.lastRouteKey && moved < 8.0 && this.lastRoutePoints.length >= 2) {
       return { points: this.lastRoutePoints, lengthMeters: this.lastRouteLengthMeters };
     }
 
-    let result: { points: [number, number][]; lengthMeters: number };
+    let result: { points: [number, number][]; lengthMeters: number; crossesBridge?: boolean };
     if (this.realCityActive && this.realCityManager?.findGpsRoutePointsWithLength) {
       result = this.realCityManager.findGpsRoutePointsWithLength(fromX, fromZ, toX, toZ);
     } else {
@@ -1022,34 +1050,42 @@ export class GameEngine {
   private async loadRealCityAsync(): Promise<void> {
     if (this.disposed || this.realCityActive) return;
     this.realCityStatus = 'loading';
+    this.realCityProgress = { pct: 4, label: 'Conectando mapa 3D…' };
     this.pushHudSnapshot();
     try {
       const mod = await import('../city/realCityManager');
       if (this.disposed) return;
       const mgr = mod.RealCityManager.getInstance();
-      const ok = await mgr.initialize();
+      const ok = await mgr.initialize((pct: number, label: string) => {
+        if (this.disposed) return;
+        this.realCityProgress = { pct, label };
+        this.pushHudSnapshot();
+      });
       if (this.disposed) return;
       if (!ok || !mgr.isRealCityActive() || !mgr.builtScene || !mgr.cityModel) {
-        console.warn('[GameEngine] Vista Alegre OSM indisponível — mantendo cidade procedural.');
+        console.warn('[GameEngine] Barra Mansa OSM indisponível — mantendo cidade procedural.');
         this.realCityStatus = 'fallback';
+        this.realCityProgress = null;
         this.pushHudSnapshot();
         return;
       }
 
-      // Mount real city & hide procedural city meshes (keeping sky, sun, lights, particles, GPS ribbon)
+      // Mount real 3D Barra Mansa city & hide procedural city + flat ground plane
       this.realCityManager = mgr;
       this.realCityActive = true;
       this.realCityStatus = 'real';
-      this.world.setProceduralCityVisible(false);
+      this.realCityProgress = null;
+      this.world.setProceduralCityVisible(false, true);
       this.world.setPlanarReflection(false, 256);
-      // Tighten shadow frustum around player & match fog to spatial chunk culling distance (250m)
+      // Tighten shadow frustum around player & extend linear fog to cover distant LOD skyline cleanly
       const sd = 48;
       this.sunLight.shadow.camera.left = -sd;
       this.sunLight.shadow.camera.right = sd;
       this.sunLight.shadow.camera.top = sd;
       this.sunLight.shadow.camera.bottom = -sd;
       this.sunLight.shadow.camera.updateProjectionMatrix();
-      this.scene.fog = new THREE.Fog(0xbfd8f5, 160, 265);
+      const lodParams = this.getRealCityLodParams();
+      this.scene.fog = new THREE.Fog(0xbfd8f5, lodParams.fogNear, lodParams.fogFar);
       if (!this.scene.children.includes(mgr.builtScene.rootGroup)) {
         this.scene.add(mgr.builtScene.rootGroup);
       }
@@ -1069,9 +1105,11 @@ export class GameEngine {
       // Safely hide & pause procedural traffic/pedestrians in real city mode (no ghost collisions)
       for (let i = 0; i < this.trafficAgents.length; i++) {
         this.trafficAgents[i].mesh.visible = false;
+        this.trafficAgents[i].mesh.position.set(0, -999, 0);
       }
       for (let i = 0; i < this.pedestrians.length; i++) {
         this.pedestrians[i].mesh.visible = false;
+        this.pedestrians[i].mesh.position.set(0, -999, 0);
       }
 
       // Snap player & owned fleet onto real Vista Alegre connected road segment near depot
@@ -1089,7 +1127,7 @@ export class GameEngine {
         if (id === this.activeVehicleId) {
           vState.x = spawn.x;
           vState.z = spawn.z;
-          vState.y = 0.06;
+          vState.y = this.surfaceY(spawn.x, spawn.z);
           vState.yaw = spawn.yaw;
         } else {
           // Keep spare vehicles well clear of spawn & chase camera (>= 28m away along connected road)
@@ -1102,7 +1140,7 @@ export class GameEngine {
           if (snapped && distFromSpawn >= 22) {
             vState.x = snapped.x;
             vState.z = snapped.z;
-            vState.y = 0.06;
+            vState.y = this.surfaceY(snapped.x, snapped.z);
             vState.yaw = snapped.yaw;
           } else {
             const sideX = spawn.x + Math.cos(spawn.yaw) * (24 + idx * 10) * lateralSign;
@@ -1110,18 +1148,19 @@ export class GameEngine {
             const snappedSide = mgr.snapToNearestRoad(sideX, sideZ);
             vState.x = snappedSide ? snappedSide.x : sideX;
             vState.z = snappedSide ? snappedSide.z : sideZ;
-            vState.y = 0.06;
+            vState.y = this.surfaceY(vState.x, vState.z);
             vState.yaw = snappedSide ? snappedSide.yaw : spawn.yaw;
           }
         }
       });
       this.syncVehicleVisuals();
+      this.syncRealCityLodAndFog(spawn.x, spawn.z);
 
       // Cache minimap data once so every HUD push is cheap
       this.minimapCache = mgr.getMinimapData();
       this.lastRouteKey = '';
 
-      // Refresh orders with real Dijkstra-verified Vista Alegre addresses
+      // Refresh orders with real Dijkstra-verified Barra Mansa / Vista Alegre addresses
       const hadStarterOrder =
         this.company.totalDeliveriesCompleted === 0 &&
         this.xp === 0 &&
@@ -1139,9 +1178,10 @@ export class GameEngine {
       this.updateActiveWaypoint();
       this.pushHudSnapshot();
     } catch (err) {
-      console.warn('[GameEngine] Falha ao carregar Vista Alegre OSM (fallback procedural mantido):', err);
+      console.warn('[GameEngine] Falha ao carregar Barra Mansa OSM (fallback procedural mantido):', err);
       this.realCityActive = false;
       this.realCityStatus = 'fallback';
+      this.realCityProgress = null;
       this.realCityManager = null;
       this.pushHudSnapshot();
     }
@@ -1290,7 +1330,7 @@ export class GameEngine {
     for (let i = 0; i < this.pedestrians.length; i++) {
       if (this.pedestrians[i].glbApplied) activeGlbPedCount++;
     }
-    if (activeGlbPedCount < maxGlbPeds) {
+    if (!this.realCityActive && activeGlbPedCount < maxGlbPeds) {
       for (let i = 0; i < this.pedestrians.length && activeGlbPedCount < maxGlbPeds; i++) {
         const ped = this.pedestrians[i];
         if (ped.glbApplied) continue;
@@ -1319,92 +1359,94 @@ export class GameEngine {
       }
     }
 
-    // 1. Swap traffic vehicles (12 CC0 hatch/sedan/wagon/SUV/pickup/van/minivan + bus)
-    for (let i = 0; i < this.trafficAgents.length; i++) {
-      const ag = this.trafficAgents[i];
-      if (ag.kitApplied) continue;
-      const glbId = ag.glbAssetId;
-      if (!this.assetManager.isGlbReady(glbId)) continue;
+    if (!this.realCityActive) {
+      // 1. Swap traffic vehicles (12 CC0 hatch/sedan/wagon/SUV/pickup/van/minivan + bus)
+      for (let i = 0; i < this.trafficAgents.length; i++) {
+        const ag = this.trafficAgents[i];
+        if (ag.kitApplied) continue;
+        const glbId = ag.glbAssetId;
+        if (!this.assetManager.isGlbReady(glbId)) continue;
 
-      if (swapsDone >= maxSwaps) {
-        remainingReady = true;
-        break;
-      }
-
-      const inst = this.assetManager.instantiate(
-        glbId,
-        ag.variant === 'bus'
-          ? {
-              tintPaintColor: ag.paintColor,
-              scaleX: 1.05,
-              scaleY: 1.12,
-              scaleZ: 1.24,
-            }
-          : undefined,
-      );
-      if (inst) {
-        ag.kitSlot.clear();
-        ag.kitSlot.add(inst.root);
-        ag.kitSlot.visible = true;
-        ag.proceduralGroup.visible = false;
-        ag.glbWheels = inst.vehicleRig.wheels;
-        ag.glbFrontWheels = inst.vehicleRig.frontWheels;
-        ag.glbHeadlightMat = inst.vehicleRig.headlightMat;
-        ag.glbTaillightMat = inst.vehicleRig.taillightMat;
-        ag.kitApplied = true;
-        swapsDone++;
-      }
-    }
-
-    // 2. Swap nearby city buildings & scenic modular street slots first (nearest-first within budget)
-    const slots = this.world.kitSlots;
-    const px = this.playerX;
-    const pz = this.playerZ;
-
-    while (swapsDone < maxSwaps) {
-      let bestIdx = -1;
-      let bestDistSq = Infinity;
-
-      for (let i = 0; i < slots.length; i++) {
-        const s = slots[i];
-        if (s.applied) continue;
-        if (!this.assetManager.isGlbReady(s.id)) continue;
-        const dx = s.x - px;
-        const dz = s.z - pz;
-        const dSq = dx * dx + dz * dz;
-        if (dSq < bestDistSq) {
-          bestDistSq = dSq;
-          bestIdx = i;
-        }
-      }
-
-      if (bestIdx === -1) break;
-
-      const slot = slots[bestIdx];
-      const inst = this.assetManager.instantiate(slot.id, {
-        scaleX: slot.scaleX,
-        scaleY: slot.scaleY,
-        scaleZ: slot.scaleZ,
-      });
-      if (inst) {
-        slot.kitSlot.clear();
-        slot.kitSlot.add(inst.root);
-        slot.kitSlot.visible = true;
-        if (slot.fallbackGroup) {
-          slot.fallbackGroup.visible = false;
-        }
-        slot.applied = true;
-        swapsDone++;
-      } else {
-        slot.applied = true;
-      }
-    }
-
-    if (swapsDone >= maxSwaps && !remainingReady) {
-      for (let i = 0; i < slots.length; i++) {
-        if (!slots[i].applied && this.assetManager.isGlbReady(slots[i].id)) {
+        if (swapsDone >= maxSwaps) {
           remainingReady = true;
           break;
+        }
+
+        const inst = this.assetManager.instantiate(
+          glbId,
+          ag.variant === 'bus'
+            ? {
+                tintPaintColor: ag.paintColor,
+                scaleX: 1.05,
+                scaleY: 1.12,
+                scaleZ: 1.24,
+              }
+            : undefined,
+        );
+        if (inst) {
+          ag.kitSlot.clear();
+          ag.kitSlot.add(inst.root);
+          ag.kitSlot.visible = true;
+          ag.proceduralGroup.visible = false;
+          ag.glbWheels = inst.vehicleRig.wheels;
+          ag.glbFrontWheels = inst.vehicleRig.frontWheels;
+          ag.glbHeadlightMat = inst.vehicleRig.headlightMat;
+          ag.glbTaillightMat = inst.vehicleRig.taillightMat;
+          ag.kitApplied = true;
+          swapsDone++;
+        }
+      }
+
+      // 2. Swap nearby city buildings & scenic modular street slots first (nearest-first within budget)
+      const slots = this.world.kitSlots;
+      const px = this.playerX;
+      const pz = this.playerZ;
+
+      while (swapsDone < maxSwaps) {
+        let bestIdx = -1;
+        let bestDistSq = Infinity;
+
+        for (let i = 0; i < slots.length; i++) {
+          const s = slots[i];
+          if (s.applied) continue;
+          if (!this.assetManager.isGlbReady(s.id)) continue;
+          const dx = s.x - px;
+          const dz = s.z - pz;
+          const dSq = dx * dx + dz * dz;
+          if (dSq < bestDistSq) {
+            bestDistSq = dSq;
+            bestIdx = i;
+          }
+        }
+
+        if (bestIdx === -1) break;
+
+        const slot = slots[bestIdx];
+        const inst = this.assetManager.instantiate(slot.id, {
+          scaleX: slot.scaleX,
+          scaleY: slot.scaleY,
+          scaleZ: slot.scaleZ,
+        });
+        if (inst) {
+          slot.kitSlot.clear();
+          slot.kitSlot.add(inst.root);
+          slot.kitSlot.visible = true;
+          if (slot.fallbackGroup) {
+            slot.fallbackGroup.visible = false;
+          }
+          slot.applied = true;
+          swapsDone++;
+        } else {
+          slot.applied = true;
+        }
+      }
+
+      if (swapsDone >= maxSwaps && !remainingReady) {
+        for (let i = 0; i < slots.length; i++) {
+          if (!slots[i].applied && this.assetManager.isGlbReady(slots[i].id)) {
+            remainingReady = true;
+            break;
+          }
         }
       }
     }
@@ -1415,6 +1457,7 @@ export class GameEngine {
   }
 
   private updateKitDistanceLod(dt: number): void {
+    if (this.realCityActive) return;
     this.kitLodTimer += dt;
     if (this.kitLodTimer < 0.25) return;
     this.kitLodTimer = 0;
@@ -2012,7 +2055,7 @@ export class GameEngine {
   }
 
   private syncVehicleVisuals(): void {
-    // Keep ALL owned vehicles simultaneously visible at their own parked world positions
+    // Keep nearby owned vehicles visible at their parked world positions (cull far spare fleet in real city)
     (Object.keys(VEHICLE_SPECS) as VehicleTypeId[]).forEach((id) => {
       const owned = this.isVehicleOwned(id);
       if (!owned) {
@@ -2024,7 +2067,11 @@ export class GameEngine {
 
       const vState = this.ownedVehicles[id];
       const inst = this.ensureVehicleMesh(id);
-      inst.root.visible = true;
+      const isFarSpare =
+        this.realCityActive &&
+        id !== this.activeVehicleId &&
+        Math.hypot(vState.x - this.playerX, vState.z - this.playerZ) > 95;
+      inst.root.visible = !isFarSpare;
       inst.bodyPaintMat.color.setHex(vState.colorHex);
 
       // Position parked vehicles cleanly at their saved world coordinates
@@ -2035,13 +2082,36 @@ export class GameEngine {
         inst.root.rotation.set(0, vState.yaw, 0);
       }
 
-      // Apply procedural damage textures, cracked headlights, and physical mesh deformation
-      applyVehicleDamageState(inst, vState.health, vState.damage, this.textures);
+      if (!isFarSpare) {
+        // Apply procedural damage textures, cracked headlights, and physical mesh deformation
+        applyVehicleDamageState(inst, vState.health, vState.damage, this.textures);
 
-      // Update visible 3D P13 blue gas cylinders mounted on each vehicle
-      inst.cylinderMeshes.forEach((cm, idx) => {
-        cm.visible = idx < vState.loadedCylinders;
-      });
+        // Update visible 3D P13 blue gas cylinders mounted on each vehicle
+        inst.cylinderMeshes.forEach((cm, idx) => {
+          cm.visible = idx < vState.loadedCylinders;
+        });
+      }
+    });
+    this.lastVehicleCullX = this.playerX;
+    this.lastVehicleCullZ = this.playerZ;
+  }
+
+  private updateSpareVehicleVisibility(): void {
+    if (!this.realCityActive) return;
+    if (Math.hypot(this.playerX - this.lastVehicleCullX, this.playerZ - this.lastVehicleCullZ) < 18) {
+      return;
+    }
+    this.lastVehicleCullX = this.playerX;
+    this.lastVehicleCullZ = this.playerZ;
+    (Object.keys(VEHICLE_SPECS) as VehicleTypeId[]).forEach((id) => {
+      if (id === this.activeVehicleId || !this.isVehicleOwned(id)) return;
+      const inst = this.vehicleMeshes[id];
+      const vState = this.ownedVehicles[id];
+      if (!inst || !vState) return;
+      const shouldShow = Math.hypot(vState.x - this.playerX, vState.z - this.playerZ) <= 95;
+      if (inst.root.visible !== shouldShow) {
+        inst.root.visible = shouldShow;
+      }
     });
   }
 
@@ -2670,34 +2740,33 @@ export class GameEngine {
         clientName: string;
         address: string;
         district: DistrictId;
+        districtLabel?: string;
         dropX: number;
         dropZ: number;
       }[] = this.realCityManager.getCustomerHouses?.() ?? [];
 
       if (realCustomers.length >= 4) {
-        const pickedIndices = new Set<number>();
-        for (let i = 0; i < 6; i++) {
-          let idx = (i * 5 + Math.floor(Math.random() * realCustomers.length)) % realCustomers.length;
-          let tries = 0;
-          while (pickedIndices.has(idx) && tries++ < realCustomers.length) {
-            idx = (idx + 1) % realCustomers.length;
-          }
-          pickedIndices.add(idx);
-          const house = realCustomers[idx];
+        const buildRealOrder = (
+          house: (typeof realCustomers)[number],
+          slotIndex: number,
+          forcePadrao = false,
+        ): DeliveryOrder => {
           const route = this.realCityManager.findGpsRoutePointsWithLength(
             this.playerX,
             this.playerZ,
             house.dropX,
             house.dropZ,
           );
-          const distMeters = Math.max(40, Math.round(route.lengthMeters || Math.hypot(house.dropX - this.playerX, house.dropZ - this.playerZ)));
-
+          const distMeters = Math.max(
+            40,
+            Math.round(route.lengthMeters || Math.hypot(house.dropX - this.playerX, house.dropZ - this.playerZ)),
+          );
           const mType: MissionType =
-            i === 0 && this.company.totalDeliveriesCompleted === 0
+            forcePadrao || (slotIndex === 0 && this.company.totalDeliveriesCompleted === 0)
               ? 'padrao'
-              : i === 2
+              : slotIndex === 2
                 ? 'restaurante'
-                : i === 4
+                : slotIndex === 4
                   ? 'urgente'
                   : 'padrao';
           let cylindersRequired = 1;
@@ -2708,16 +2777,23 @@ export class GameEngine {
           const rainBonus = this.weather === 'chuva' ? 1.35 : 1.0;
           const lvMult = PROGRESSION_LEVELS[this.level - 1].rewardMultiplier;
           const basePerCyl = mType === 'restaurante' ? 52 : 42;
-          const reward = Math.round((cylindersRequired * basePerCyl + Math.round(distMeters * 0.14)) * (isUrgent ? 1.35 : 1.0) * rainBonus * lvMult);
-          const timeLimitSec = Math.round(Math.max(70, (distMeters / 8.5 + 52) * (isUrgent ? 0.78 : 1.15)));
+          const reward = Math.round(
+            (cylindersRequired * basePerCyl + Math.round(distMeters * 0.14)) *
+              (isUrgent ? 1.35 : 1.0) *
+              rainBonus *
+              lvMult,
+          );
+          const timeLimitSec = Math.round(Math.max(75, (distMeters / 8.5 + 56) * (isUrgent ? 0.8 : 1.18)));
           const paymentMethod: PaymentMethod = Math.random() > 0.42 ? 'dinheiro' : 'cartao';
+          const distInfo = this.realCityManager.getDistrictAt?.(house.dropX, house.dropZ);
+          const districtLabel = house.districtLabel || distInfo?.label || 'Barra Mansa';
 
-          orders.push({
-            id: `ord_va_${Date.now()}_${i}_${Math.floor(Math.random() * 999)}`,
+          return {
+            id: `ord_bm_${Date.now()}_${slotIndex}_${Math.floor(Math.random() * 999)}`,
             clientName: house.clientName,
             address: house.address,
             district: house.district || 'centro',
-            districtName: 'Vista Alegre',
+            districtName: districtLabel,
             missionType: mType,
             missionLabel: missionLabels[mType],
             productLabel:
@@ -2735,50 +2811,58 @@ export class GameEngine {
             distanceMeters: distMeters,
             unlockLevel: 1,
             isNarrowAlley: false,
-          });
+            crossesBridge: Boolean(route.crossesBridge),
+          };
+        };
+
+        const pickedIndices = new Set<number>();
+        for (let i = 0; i < 6; i++) {
+          let idx = (i * 7 + Math.floor(Math.random() * realCustomers.length)) % realCustomers.length;
+          let tries = 0;
+          while (pickedIndices.has(idx) && tries++ < realCustomers.length) {
+            idx = (idx + 1) % realCustomers.length;
+          }
+          pickedIndices.add(idx);
+          orders.push(buildRealOrder(realCustomers[idx], i));
         }
-        // Keep nearby deliveries (<= 350m) prioritized so starter & autopilot routes stay crisp and playable
-        if (this.autopilotActive || !orders.some((o) => o.distanceMeters <= 350)) {
+
+        // Keep at least one nearby delivery (<= 380m) for crisp starter/local runs
+        if (!orders.some((o) => o.distanceMeters <= 380)) {
           const nearbyCandidates = realCustomers
             .map((h) => ({
               h,
               d: Math.hypot(h.dropX - this.playerX, h.dropZ - this.playerZ),
             }))
-            .filter((c) => c.d >= 60 && c.d <= 330)
+            .filter((c) => c.d >= 60 && c.d <= 350)
             .sort((a, b) => a.d - b.d);
           if (nearbyCandidates.length > 0 && orders.length > 0) {
             const pick = nearbyCandidates[Math.floor(Math.random() * Math.min(5, nearbyCandidates.length))].h;
-            const route = this.realCityManager.findGpsRoutePointsWithLength(
-              this.playerX,
-              this.playerZ,
-              pick.dropX,
-              pick.dropZ,
-            );
-            const distMeters = Math.max(40, Math.round(route.lengthMeters || Math.hypot(pick.dropX - this.playerX, pick.dropZ - this.playerZ)));
-            if (distMeters <= 420) {
-              const lvMult = PROGRESSION_LEVELS[this.level - 1].rewardMultiplier;
-              const rainBonus = this.weather === 'chuva' ? 1.35 : 1.0;
-              const timeLimitSec = Math.round(Math.max(70, (distMeters / 8.5 + 52) * 1.15));
-              orders[0] = {
-                ...orders[0],
-                clientName: pick.clientName,
-                address: pick.address,
-                district: pick.district || 'centro',
-                missionType: 'padrao',
-                missionLabel: missionLabels.padrao,
-                cylindersRequired: 1,
-                productLabel: '1x Botijão P13 (13kg)',
-                reward: Math.round((42 + Math.round(distMeters * 0.14)) * rainBonus * lvMult),
-                xpReward: Math.round(67 + distMeters * 0.08),
-                timeLimitSec,
-                timeRemainingSec: timeLimitSec,
-                targetX: pick.dropX,
-                targetZ: pick.dropZ,
-                distanceMeters: distMeters,
-              };
+            const localOrd = buildRealOrder(pick, 0, true);
+            if (localOrd.distanceMeters <= 440) {
+              orders[0] = localOrd;
             }
           }
         }
+
+        // Ensure at least one bridge-crossing delivery to Centro / across Rio Paraíba when bridges exist
+        if ((this.realCityManager.cityModel?.bridgesCount ?? 0) > 0 && !orders.some((o) => o.crossesBridge)) {
+          const farCustomers = realCustomers
+            .map((h) => ({
+              h,
+              d: Math.hypot(h.dropX - this.playerX, h.dropZ - this.playerZ),
+            }))
+            .filter((c) => c.d >= 420 && c.d <= 1550)
+            .sort((a, b) => a.d - b.d);
+          for (let c = 0; c < Math.min(12, farCustomers.length); c++) {
+            const probe = farCustomers[Math.floor((c / Math.min(12, farCustomers.length)) * farCustomers.length)].h;
+            const ord = buildRealOrder(probe, orders.length - 1);
+            if (ord.crossesBridge && ord.distanceMeters <= 1750) {
+              orders[orders.length - 1] = ord;
+              break;
+            }
+          }
+        }
+
         orders.sort((a, b) => a.distanceMeters - b.distanceMeters);
         return orders;
       }
@@ -3406,21 +3490,12 @@ export class GameEngine {
     if (this.disposed) return;
     const width = this.container.clientWidth || window.innerWidth;
     const height = this.container.clientHeight || window.innerHeight;
+    this.isMobileViewport = this.detectMobileViewport();
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
-    this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 0.7 : Math.min(window.devicePixelRatio, 2),
-    );
-    if (this.composer) {
-      this.composer.setSize(width, height);
-    }
-    if (this.bloomPass) {
-      this.bloomPass.setSize(
-        Math.max(1, Math.floor(width * 0.5)),
-        Math.max(1, Math.floor(height * 0.5)),
-      );
-    }
+    this.applyTargetPixelRatio(width, height);
+    this.syncRealCityLodAndFog();
     if (this.isSoftwareGl) {
       window.clearTimeout(this.frameId);
       this.frameId = window.setTimeout(this.tick, 60);
@@ -3469,74 +3544,99 @@ export class GameEngine {
     }
     this.justPressedKeys.clear();
 
-    // Rolling FPS & Adaptive Mobile Quality Monitor (with hysteresis so auto never oscillates)
+    // 3-Second Rolling Average FPS & Adaptive Quality Monitor (engages automatically on FPS < 25)
     this.frameTimeSum += rawDt;
     this.frameTimeCount++;
-    if (this.frameTimeCount >= 60) {
-      const avgDt = this.frameTimeSum / this.frameTimeCount;
-      this.currentFps = Math.round(1 / Math.max(0.004, avgDt));
+    this.perfWindowTime += rawDt;
+    this.perfWindowFrames++;
+    if (this.perfWindowTime >= 3.0 && this.perfWindowFrames > 0) {
+      const avgFps = Math.round(this.perfWindowFrames / Math.max(0.1, this.perfWindowTime));
+      this.currentFps = avgFps;
       this.frameTimeSum = 0;
       this.frameTimeCount = 0;
+      this.perfWindowTime = 0;
+      this.perfWindowFrames = 0;
 
-      // Auto-bypass EffectComposer/bloom whenever FPS stays < 25 (huge GPU/draw-call win for all players!)
-      if (!this.isSoftwareGl && this.composer) {
-        if (!this.bypassPostProcess && this.currentFps > 0 && this.currentFps < 25) {
-          this.lowFpsStreak++;
-          this.highFpsStreak = 0;
-          if (this.lowFpsStreak >= 2 || this.currentFps < 19) {
+      if (!this.isSoftwareGl) {
+        if (avgFps < 25) {
+          this.lowPerfStreak++;
+          this.highPerfStreak = 0;
+          let changed = false;
+
+          if (!this.bypassPostProcess) {
             this.bypassPostProcess = true;
-            this.lowFpsStreak = 0;
-            console.log(`[Perf] Post-processing/Bloom desligado automaticamente (FPS=${this.currentFps}).`);
+            changed = true;
           }
-        } else if (this.bypassPostProcess && this.currentFps > 42) {
-          this.highFpsStreak++;
-          this.lowFpsStreak = 0;
-          if (this.highFpsStreak >= 3) {
-            this.bypassPostProcess = false;
-            this.highFpsStreak = 0;
-            console.log(`[Perf] Post-processing/Bloom reativado (FPS=${this.currentFps}).`);
+
+          if (this.graphicsSettings.preset === 'auto') {
+            const nextTier: Exclude<GraphicsPreset, 'auto'> =
+              avgFps < 22 || this.autoTier === 'medium' || this.lowPerfStreak >= 2
+                ? 'low'
+                : 'medium';
+            if (this.autoTier !== nextTier) {
+              this.autoTier = nextTier;
+              changed = true;
+            }
+          } else if (avgFps < 22 || this.lowPerfStreak >= 2) {
+            if (!this.adaptiveForcedLow) {
+              this.adaptiveForcedLow = true;
+              changed = true;
+            }
+          }
+
+          this.adaptiveQualityScale = Math.max(0.45, this.adaptiveQualityScale - 0.25);
+          this.world.particles.setQualityScale(this.adaptiveQualityScale);
+
+          if (changed || this.autoTier === 'low' || this.adaptiveForcedLow) {
+            this.applyGraphicsSettings(false);
+            this.syncRealCityLodAndFog();
+            this.lastQualityAdjustTime = now;
+            if (changed) {
+              const p = this.getRealCityLodParams();
+              console.log(
+                `[Perf] Qualidade adaptativa -> ${this.getQualityModeLabel()} (FPS=${avgFps}/3s, Raio=${p.chunkRadius}m)`,
+              );
+            }
+          }
+        } else if (avgFps >= 25 && avgFps < 31) {
+          this.lowPerfStreak = 0;
+          this.highPerfStreak = 0;
+          if (this.graphicsSettings.preset === 'auto' && this.autoTier === 'high') {
+            this.autoTier = 'medium';
+            this.applyGraphicsSettings(false);
+            this.syncRealCityLodAndFog();
+            this.lastQualityAdjustTime = now;
+          }
+        } else if (avgFps > 48) {
+          this.lowPerfStreak = 0;
+          this.highPerfStreak++;
+          if (this.highPerfStreak >= 2 && now - this.lastQualityAdjustTime > 6000) {
+            this.highPerfStreak = 0;
+            let upgraded = false;
+            if (this.adaptiveForcedLow) {
+              this.adaptiveForcedLow = false;
+              upgraded = true;
+            } else if (this.graphicsSettings.preset === 'auto') {
+              if (this.autoTier === 'low') {
+                this.autoTier = 'medium';
+                upgraded = true;
+              } else if (this.autoTier === 'medium' && avgFps > 55) {
+                this.autoTier = 'high';
+                upgraded = true;
+              }
+            }
+            if (upgraded) {
+              this.adaptiveQualityScale = Math.min(1.0, this.adaptiveQualityScale + 0.15);
+              this.world.particles.setQualityScale(this.adaptiveQualityScale);
+              this.bypassPostProcess = false;
+              this.applyGraphicsSettings(false);
+              this.syncRealCityLodAndFog();
+              this.lastQualityAdjustTime = now;
+            }
           }
         } else {
-          this.lowFpsStreak = 0;
-          this.highFpsStreak = 0;
-        }
-      }
-
-      if (
-        !this.isSoftwareGl &&
-        this.graphicsSettings.preset === 'auto' &&
-        now - this.lastQualityAdjustTime > 4500
-      ) {
-        if (this.currentFps < 32) {
-          this.adaptiveQualityScale = Math.max(0.6, this.adaptiveQualityScale - 0.15);
-          this.world.particles.setQualityScale(this.adaptiveQualityScale);
-          if (this.autoTier === 'high') {
-            this.autoTier = 'medium';
-            this.applyGraphicsSettings(false);
-          } else if (this.autoTier === 'medium' && this.currentFps < 24) {
-            this.autoTier = 'low';
-            this.applyGraphicsSettings(false);
-          }
-          const capDpr = Math.max(window.innerWidth, window.innerHeight) >= 960 ? 1.25 : 1.5;
-          this.renderer.setPixelRatio(
-            Math.min(window.devicePixelRatio || 1, capDpr, 0.9 + this.adaptiveQualityScale * 0.6),
-          );
-          this.lastQualityAdjustTime = now;
-        } else if (this.currentFps > 52) {
-          this.adaptiveQualityScale = Math.min(1.0, this.adaptiveQualityScale + 0.1);
-          this.world.particles.setQualityScale(this.adaptiveQualityScale);
-          if (this.autoTier === 'low') {
-            this.autoTier = 'medium';
-            this.applyGraphicsSettings(false);
-          } else if (this.autoTier === 'medium' && this.currentFps > 56) {
-            this.autoTier = 'high';
-            this.applyGraphicsSettings(false);
-          }
-          const capDpr = Math.max(window.innerWidth, window.innerHeight) >= 960 ? 1.25 : 1.5;
-          this.renderer.setPixelRatio(
-            Math.min(window.devicePixelRatio || 1, capDpr, 1.0 + this.adaptiveQualityScale * 0.5),
-          );
-          this.lastQualityAdjustTime = now;
+          this.lowPerfStreak = 0;
+          this.highPerfStreak = 0;
         }
       }
     }
@@ -3590,7 +3690,7 @@ export class GameEngine {
     );
 
     if (this.realCityActive) {
-      this.realCityManager?.builtScene?.updateCulling?.(vState.x, vState.z, 250, 52);
+      this.syncRealCityLodAndFog(vState.x, vState.z);
     }
     this.processPendingKitSwaps(6);
     this.updateKitDistanceLod(dt);
@@ -3686,7 +3786,8 @@ export class GameEngine {
       this.courierMixer.update(dt);
     }
     if (this.realCityActive) {
-      this.realCityManager?.builtScene?.updateCulling?.(this.playerX, this.playerZ, 250, 52);
+      this.syncRealCityLodAndFog(this.playerX, this.playerZ);
+      this.updateSpareVehicleVisibility();
     }
     this.processPendingKitSwaps(6);
     this.updateKitDistanceLod(dt);
@@ -3709,7 +3810,7 @@ export class GameEngine {
       this.mpManager.pushLocalTransform(
         {
           x: this.playerX,
-          y: groundHeightAt(this.playerX, this.playerZ),
+          y: this.surfaceY(this.playerX, this.playerZ),
           z: this.playerZ,
           yaw: this.playerYaw,
           vx,
@@ -3806,13 +3907,13 @@ export class GameEngine {
 
           const w1X = activeV.x - rx * rearHalfW + fx * rearZ;
           const w1Z = activeV.z - rz * rearHalfW + fz * rearZ;
-          const w1Y = groundHeightAt(w1X, w1Z) + 0.06;
+          const w1Y = this.surfaceY(w1X, w1Z) + 0.06;
           this.world.spawnDustPuff(w1X, w1Y, w1Z, -fx * 1.5, -fz * 1.5, intensity);
 
           if (!spec.isMoto) {
             const w2X = activeV.x + rx * rearHalfW + fx * rearZ;
             const w2Z = activeV.z + rz * rearHalfW + fz * rearZ;
-            const w2Y = groundHeightAt(w2X, w2Z) + 0.06;
+            const w2Y = this.surfaceY(w2X, w2Z) + 0.06;
             this.world.spawnDustPuff(w2X, w2Y, w2Z, -fx * 1.5, -fz * 1.5, intensity);
           }
         }
@@ -3892,9 +3993,16 @@ export class GameEngine {
       if (st.depotLoadCooldown > 0) st.depotLoadCooldown -= dt;
 
       if (!this.activeOrder && this.availableOrders.length > 0 && !st.finished && !st.failed) {
-        const shortOrd = this.availableOrders.find((o) => o.distanceMeters <= 350) ?? this.availableOrders[0];
+        const bridgeOrd = this.availableOrders.find((o) => o.crossesBridge && o.distanceMeters <= 1650);
+        const shortOrd =
+          bridgeOrd ??
+          this.availableOrders.find((o) => o.distanceMeters <= 420) ??
+          this.availableOrders[0];
         this.acceptOrder(shortOrd.id, true);
-        console.log(`[Autopilot] Pedido aceito automaticamente (${shortOrd.distanceMeters}m):`, shortOrd.address);
+        console.log(
+          `[Autopilot] Pedido aceito automaticamente (${shortOrd.distanceMeters}m, ponte=${shortOrd.crossesBridge ? 'SIM' : 'NÃO'}):`,
+          shortOrd.address,
+        );
       }
 
       if (this.deliveryPhase === 'TO_DEPOT' && st.depotLoadCooldown <= 0 && !st.failed) {
@@ -3908,6 +4016,9 @@ export class GameEngine {
 
       const curStreet = this.getActiveStreetName(vState.x, vState.z);
       if (curStreet) st.streets.add(curStreet);
+      if (this.realCityActive && this.realCityManager?.roadGraph?.isPointOnBridge?.(vState.x, vState.z)) {
+        st.crossedBridge = true;
+      }
       if (this.currentFps > 1 && this.currentFps < 240) {
         st.fpsSum += this.currentFps;
         st.fpsSamples++;
@@ -3923,7 +4034,7 @@ export class GameEngine {
         this.speedMs = 0;
         const avgFps = st.fpsSamples > 0 ? Math.round(st.fpsSum / st.fpsSamples) : this.currentFps;
         console.error(
-          `[Autopilot] FALHA: veículo dentro de prédio em (${vState.x.toFixed(1)}, ${vState.z.toFixed(1)}) rua="${curStreet}" | streets=[${Array.from(st.streets).join(', ')}] collisions=${st.collisions} avgFps=${avgFps} minFps=${st.fpsMin === 999 ? avgFps : st.fpsMin}`,
+          `[Autopilot] FALHA: veículo dentro de prédio em (${vState.x.toFixed(1)}, ${vState.z.toFixed(1)}) rua="${curStreet}" ponte=${st.crossedBridge ? 'SIM' : 'NÃO'} | streets=[${Array.from(st.streets).join(', ')}] collisions=${st.collisions} avgFps=${avgFps} minFps=${st.fpsMin === 999 ? avgFps : st.fpsMin}`,
         );
       }
 
@@ -3938,7 +4049,7 @@ export class GameEngine {
           st.lastLogTimer = 0;
           const avgFps = st.fpsSamples > 0 ? Math.round(st.fpsSum / st.fpsSamples) : this.currentFps;
           console.log(
-            `[Autopilot] streets=${st.streets.size} collisions=${st.collisions} stuck=${st.stuckEvents} avgFps=${avgFps} minFps=${st.fpsMin === 999 ? avgFps : st.fpsMin} rem=${Math.round(this.trimmedRouteLengthMeters)}m street="${curStreet}"`,
+            `[Autopilot] streets=${st.streets.size} ponte=${st.crossedBridge ? 'SIM' : 'NÃO'} collisions=${st.collisions} stuck=${st.stuckEvents} avgFps=${avgFps} minFps=${st.fpsMin === 999 ? avgFps : st.fpsMin} rem=${Math.round(this.trimmedRouteLengthMeters)}m street="${curStreet}"`,
           );
         }
 
@@ -3954,7 +4065,7 @@ export class GameEngine {
               if (st.stuckTimer >= 3.0) {
                 st.stuckTimer = 0;
                 st.stuckEvents++;
-                if (st.stuckEvents >= 2) {
+                if (st.stuckEvents >= 4) {
                   st.failed = true;
                   this.speedMs = 0;
                   forwardInput = 0;
@@ -3962,13 +4073,24 @@ export class GameEngine {
                   handbrake = true;
                   const avgFps = st.fpsSamples > 0 ? Math.round(st.fpsSum / st.fpsSamples) : this.currentFps;
                   console.error(
-                    `[Autopilot] FALHA: travado após ${st.stuckEvents} tentativas em (${vState.x.toFixed(1)}, ${vState.z.toFixed(1)}) rua="${curStreet}" | streets=[${Array.from(st.streets).join(', ')}] collisions=${st.collisions} avgFps=${avgFps} minFps=${st.fpsMin === 999 ? avgFps : st.fpsMin}`,
+                    `[Autopilot] FALHA: travado após ${st.stuckEvents} tentativas em (${vState.x.toFixed(1)}, ${vState.z.toFixed(1)}) rua="${curStreet}" ponte=${st.crossedBridge ? 'SIM' : 'NÃO'} | streets=[${Array.from(st.streets).join(', ')}] collisions=${st.collisions} avgFps=${avgFps} minFps=${st.fpsMin === 999 ? avgFps : st.fpsMin}`,
                   );
                 } else {
-                  st.recoverTimer = 1.65;
+                  if (st.stuckEvents >= 2 && this.realCityActive && this.realCityManager?.snapToNearestRoad) {
+                    const snapped = this.realCityManager.snapToNearestRoad(vState.x, vState.z);
+                    if (snapped) {
+                      vState.x = snapped.x;
+                      vState.z = snapped.z;
+                      vState.y = this.surfaceY(snapped.x, snapped.z);
+                      vState.yaw = snapped.yaw;
+                      this.playerX = snapped.x;
+                      this.playerZ = snapped.z;
+                    }
+                  }
+                  st.recoverTimer = 1.75;
                   st.recoverSign = st.stuckEvents % 2 === 0 ? 1 : -1;
                   this.lastRouteKey = '';
-                  console.warn(`[Autopilot] STUCK #${st.stuckEvents} em "${curStreet}" — dando ré e replanejando.`);
+                  console.warn(`[Autopilot] STUCK #${st.stuckEvents} em "${curStreet}" — manobra de ré e replanejamento.`);
                 }
               }
             } else {
@@ -3982,7 +4104,7 @@ export class GameEngine {
             if (st.recoverTimer > 0) {
               st.recoverTimer -= dt;
               forwardInput = -1;
-              steerInput = st.recoverSign * 0.9;
+              steerInput = st.recoverSign * 0.95;
             } else if (distGoal <= 6.5) {
               forwardInput = 0;
               steerInput = 0;
@@ -3996,7 +4118,7 @@ export class GameEngine {
                 }
               }
             } else {
-              // Look ahead ~9.5m along forward-trimmed route polyline
+              // Look ahead ~10.5m along forward-trimmed route polyline
               let lookPt = routeToFollow[Math.min(routeToFollow.length - 1, 1)];
               let accum = 0;
               for (let i = 0; i < routeToFollow.length - 1; i++) {
@@ -4004,7 +4126,7 @@ export class GameEngine {
                 const b = routeToFollow[i + 1];
                 accum += Math.hypot(b[0] - a[0], b[1] - a[1]);
                 lookPt = b;
-                if (accum >= 9.5) break;
+                if (accum >= 10.5) break;
               }
               const desiredYaw = Math.atan2(lookPt[0] - vState.x, lookPt[1] - vState.z);
               let diff = desiredYaw - vState.yaw;
@@ -4012,8 +4134,37 @@ export class GameEngine {
               while (diff < -Math.PI) diff += Math.PI * 2;
 
               steerInput = THREE.MathUtils.clamp(diff * 1.45, -1, 1);
-              const turnFactor = Math.abs(diff) > 0.75 ? 0.42 : Math.abs(diff) > 0.35 ? 0.72 : 1.0;
-              const targetSpeedMs = (26 / 3.6) * turnFactor * (distGoal < 14 ? 0.65 : 1.0);
+
+              // Obstacle whisker check: avoid clipping building corners or water banks
+              let obstacleSlow = 1.0;
+              if (this.realCityActive && this.realCityManager) {
+                const colSys = this.realCityManager.getCollisionSystem?.();
+                const isHazardAt = (wx: number, wz: number) =>
+                  Boolean(colSys?.checkCircle?.(wx, wz, 1.35)) ||
+                  Boolean(this.realCityManager?.isInsideRiverWater?.(wx, wz));
+                const fHit =
+                  isHazardAt(vState.x + Math.sin(vState.yaw) * 4.5, vState.z + Math.cos(vState.yaw) * 4.5) ||
+                  isHazardAt(vState.x + Math.sin(vState.yaw) * 7.8, vState.z + Math.cos(vState.yaw) * 7.8);
+                if (fHit) {
+                  const lHit = isHazardAt(
+                    vState.x + Math.sin(vState.yaw + 0.48) * 5.8,
+                    vState.z + Math.cos(vState.yaw + 0.48) * 5.8,
+                  );
+                  const rHit = isHazardAt(
+                    vState.x + Math.sin(vState.yaw - 0.48) * 5.8,
+                    vState.z + Math.cos(vState.yaw - 0.48) * 5.8,
+                  );
+                  if (!lHit && rHit) steerInput = THREE.MathUtils.clamp(steerInput + 0.85, -1, 1);
+                  else if (lHit && !rHit) steerInput = THREE.MathUtils.clamp(steerInput - 0.85, -1, 1);
+                  else steerInput = diff >= 0 ? 0.9 : -0.9;
+                  obstacleSlow = 0.48;
+                }
+              }
+
+              const turnFactor = Math.abs(diff) > 0.75 ? 0.45 : Math.abs(diff) > 0.35 ? 0.74 : 1.0;
+              const baseCruiseKmh = this.activeOrder?.crossesBridge ? 36 : 28;
+              const targetSpeedMs =
+                (baseCruiseKmh / 3.6) * turnFactor * obstacleSlow * (distGoal < 14 ? 0.62 : 1.0);
               if (this.speedMs < targetSpeedMs - 0.35) {
                 forwardInput = 1;
               } else if (this.speedMs > targetSpeedMs + 0.8) {
@@ -4240,7 +4391,7 @@ export class GameEngine {
         // Directional Effekseer-equiv. sparks along impact normal + paint flecks
         this.world.particles.spawnCollisionSparks(
           resolved.hitX,
-          groundHeightAt(resolved.hitX, resolved.hitZ) + 0.78,
+          this.surfaceY(resolved.hitX, resolved.hitZ) + 0.78,
           resolved.hitZ,
           resolved.nx,
           resolved.nz,
@@ -4248,7 +4399,7 @@ export class GameEngine {
         );
         this.world.spawnBurstParticles(
           resolved.hitX,
-          groundHeightAt(resolved.hitX, resolved.hitZ) + 0.85,
+          this.surfaceY(resolved.hitX, resolved.hitZ) + 0.85,
           resolved.hitZ,
           vState.colorHex,
           6,
@@ -4258,9 +4409,9 @@ export class GameEngine {
       }
     }
 
-    const boundHalf = this.realCityActive ? 540 : WORLD_HALF_SIZE - 12;
-    vState.x = THREE.MathUtils.clamp(resolved.x, -boundHalf, boundHalf);
-    vState.z = THREE.MathUtils.clamp(resolved.z, -boundHalf, boundHalf);
+    const bounds = this.getActiveWorldBounds();
+    vState.x = THREE.MathUtils.clamp(resolved.x, bounds.minX, bounds.maxX);
+    vState.z = THREE.MathUtils.clamp(resolved.z, bounds.minZ, bounds.maxZ);
     if (this.isMultiplayerSession && this.remotePlayersRenderer) {
       const mpCol = this.remotePlayersRenderer.resolveCollisionWithLocalPlayer(
         vState.x,
@@ -4268,10 +4419,24 @@ export class GameEngine {
         Math.max(0.75, spec.width * 0.56),
       );
       if (mpCol.bumped) {
-        vState.x = THREE.MathUtils.clamp(mpCol.x, -boundHalf, boundHalf);
-        vState.z = THREE.MathUtils.clamp(mpCol.z, -boundHalf, boundHalf);
+        vState.x = THREE.MathUtils.clamp(mpCol.x, bounds.minX, bounds.maxX);
+        vState.z = THREE.MathUtils.clamp(mpCol.z, bounds.minZ, bounds.maxZ);
         this.speedMs *= 0.88;
       }
+    }
+    if (this.realCityActive && this.realCityManager?.isInsideRiverWater?.(vState.x, vState.z)) {
+      const rescued = this.realCityManager.snapToNearestRoad?.(vState.x, vState.z);
+      if (rescued) {
+        vState.x = rescued.x;
+        vState.z = rescued.z;
+        vState.yaw = rescued.yaw;
+      }
+      this.speedMs = 0;
+      this.callbacks.onToast({
+        title: 'Margem do Rio Paraíba',
+        detail: 'Veículo recolocado na via mais próxima com segurança.',
+        tone: 'warning',
+      });
     }
     vState.y = this.surfaceY(vState.x, vState.z);
 
@@ -4296,7 +4461,7 @@ export class GameEngine {
         const fine = 95;
         this.money = Math.max(0, this.money - fine);
         this.audio.playFineAlert();
-        this.world.spawnBurstParticles(nearRadar.x, groundHeightAt(nearRadar.x, nearRadar.z) + 4.8, nearRadar.z, 0xffffff, 14);
+        this.world.spawnBurstParticles(nearRadar.x, this.surfaceY(nearRadar.x, nearRadar.z) + 4.8, nearRadar.z, 0xffffff, 14);
         this.callbacks.onToast({
           title: `Multa de Radar (-R$ ${fine})`,
           detail: `Velocidade de ${Math.round(speedKmh)} km/h acima do limite de 50 km/h!`,
@@ -4310,9 +4475,14 @@ export class GameEngine {
     this.playerZ = vState.z;
     this.playerYaw = vState.yaw;
 
-    // Align vehicle mesh with terrain normal + yaw + motorcycle lean
-    groundNormalAt(vState.x, vState.z, _normalOut);
-    _tmpVec.set(_normalOut.x, _normalOut.y, _normalOut.z);
+    // Align vehicle mesh with terrain/bridge normal + yaw + motorcycle lean
+    if (this.realCityActive && this.realCityManager?.getSurfaceNormal) {
+      const [nx, ny, nz] = this.realCityManager.getSurfaceNormal(vState.x, vState.z);
+      _tmpVec.set(nx, ny, nz);
+    } else {
+      groundNormalAt(vState.x, vState.z, _normalOut);
+      _tmpVec.set(_normalOut.x, _normalOut.y, _normalOut.z);
+    }
     _slopeQuat.setFromUnitVectors(_upVec, _tmpVec);
     _yawQuat.setFromAxisAngle(_upVec, vState.yaw);
     _finalQuat.multiplyQuaternions(_slopeQuat, _yawQuat);
@@ -4609,8 +4779,9 @@ export class GameEngine {
       const nextX = this.playerX + mx * moveSpeed * dt;
       const nextZ = this.playerZ + mz * moveSpeed * dt;
       const resolved = this.resolveWorldCollisions(nextX, nextZ, this.playerYaw, 0, 0.44, true);
-      this.playerX = THREE.MathUtils.clamp(resolved.x, -WORLD_HALF_SIZE + 10, WORLD_HALF_SIZE - 10);
-      this.playerZ = THREE.MathUtils.clamp(resolved.z, -WORLD_HALF_SIZE + 10, WORLD_HALF_SIZE - 10);
+      const bounds = this.getActiveWorldBounds();
+      this.playerX = THREE.MathUtils.clamp(resolved.x, bounds.minX, bounds.maxX);
+      this.playerZ = THREE.MathUtils.clamp(resolved.z, bounds.minZ, bounds.maxZ);
       if (this.isMultiplayerSession && this.remotePlayersRenderer) {
         const mpCol = this.remotePlayersRenderer.resolveCollisionWithLocalPlayer(
           this.playerX,
@@ -4618,8 +4789,15 @@ export class GameEngine {
           0.46,
         );
         if (mpCol.bumped) {
-          this.playerX = THREE.MathUtils.clamp(mpCol.x, -WORLD_HALF_SIZE + 10, WORLD_HALF_SIZE - 10);
-          this.playerZ = THREE.MathUtils.clamp(mpCol.z, -WORLD_HALF_SIZE + 10, WORLD_HALF_SIZE - 10);
+          this.playerX = THREE.MathUtils.clamp(mpCol.x, bounds.minX, bounds.maxX);
+          this.playerZ = THREE.MathUtils.clamp(mpCol.z, bounds.minZ, bounds.maxZ);
+        }
+      }
+      if (this.realCityActive && this.realCityManager?.isInsideRiverWater?.(this.playerX, this.playerZ)) {
+        const rescued = this.realCityManager.snapToNearestRoad?.(this.playerX, this.playerZ);
+        if (rescued) {
+          this.playerX = rescued.x;
+          this.playerZ = rescued.z;
         }
       }
     }
@@ -5702,7 +5880,7 @@ export class GameEngine {
       const elapsed = (performance.now() / 1000 - st.startTime).toFixed(1);
       const avgFps = st.fpsSamples > 0 ? Math.round(st.fpsSum / st.fpsSamples) : this.currentFps;
       console.log(
-        `[Autopilot] ENTREGA OK em ${elapsed}s | streets=${st.streets.size} [${Array.from(st.streets).join(', ')}] collisions=${st.collisions} stuck=${st.stuckEvents} avgFps=${avgFps} minFps=${st.fpsMin === 999 ? avgFps : st.fpsMin}`,
+        `[Autopilot] ENTREGA OK em ${elapsed}s | ponte=${st.crossedBridge ? 'SIM' : 'NÃO'} streets=${st.streets.size} [${Array.from(st.streets).join(', ')}] collisions=${st.collisions} stuck=${st.stuckEvents} avgFps=${avgFps} minFps=${st.fpsMin === 999 ? avgFps : st.fpsMin}`,
       );
     }
 
@@ -5828,7 +6006,7 @@ export class GameEngine {
     this.sunLight.position.set(snapX + sunX, effectiveSunY, snapZ + 65);
     this.sunLight.target.position.set(snapX, 0, snapZ);
 
-    const daySky = this.weather === 'chuva' ? 0x7c8ea3 : this.weather === 'nublado' ? 0x9fb2c7 : 0x7dd3fc;
+    const daySky = this.weather === 'chuva' ? 0xb4c4d4 : this.weather === 'nublado' ? 0x9fb2c7 : 0x7dd3fc;
     const nightSky = 0x162447;
     const sunsetSky = 0xf59e42;
 
@@ -5850,6 +6028,9 @@ export class GameEngine {
 
     (this.scene.background as THREE.Color).copy(skyCol).lerp(targetSmogCol, this.currentSmog * 0.45);
     this.fog.color.copy(skyCol).lerp(targetSmogCol, this.currentSmog * 0.78);
+    if (this.scene.fog && this.scene.fog !== this.fog && 'color' in this.scene.fog) {
+      (this.scene.fog as THREE.Fog).color.copy(skyCol);
+    }
 
     this.currentNightFactor = nightFactor;
     this.renderElapsed += dt;
@@ -5867,29 +6048,45 @@ export class GameEngine {
         .copy(_hemiDayGroundCol)
         .lerp(_hemiNightGroundCol, nightFactor);
       this.sunLight.intensity = THREE.MathUtils.lerp(
-        this.weather === 'chuva' ? 1.35 : 2.15,
+        this.weather === 'chuva' ? 1.55 : 2.15,
         0.65,
         nightFactor,
       );
-      this.hemiLight.intensity = THREE.MathUtils.lerp(1.08, 0.58, nightFactor);
-      this.ambientLight.intensity = THREE.MathUtils.lerp(0.36, 0.26, nightFactor);
+      this.hemiLight.intensity = THREE.MathUtils.lerp(
+        this.weather === 'chuva' ? 1.25 : 1.08,
+        0.58,
+        nightFactor,
+      );
+      this.ambientLight.intensity = THREE.MathUtils.lerp(
+        this.weather === 'chuva' ? 0.46 : 0.36,
+        0.26,
+        nightFactor,
+      );
     } else {
       this.sunLight.color.setHex(0xfffbeb);
       this.hemiLight.color.setHex(0xcce8ff);
       this.hemiLight.groundColor.setHex(0x7c8276);
       this.sunLight.intensity = THREE.MathUtils.lerp(
-        this.weather === 'chuva' ? 1.25 : 1.95,
+        this.weather === 'chuva' ? 1.45 : 1.95,
         0.58,
         nightFactor,
       );
-      this.hemiLight.intensity = THREE.MathUtils.lerp(1.12, 0.56, nightFactor);
-      this.ambientLight.intensity = THREE.MathUtils.lerp(0.38, 0.26, nightFactor);
+      this.hemiLight.intensity = THREE.MathUtils.lerp(
+        this.weather === 'chuva' ? 1.22 : 1.12,
+        0.56,
+        nightFactor,
+      );
+      this.ambientLight.intensity = THREE.MathUtils.lerp(
+        this.weather === 'chuva' ? 0.45 : 0.38,
+        0.26,
+        nightFactor,
+      );
     }
 
     // Update sky dome & GLSL mirror-reflective river
     _sunDir.set(sunX, Math.max(24, sunY), 65).normalize();
     _skyZenithCol
-      .setHex(this.weather === 'chuva' ? 0x4b5d73 : this.weather === 'nublado' ? 0x6c8299 : 0x1b4d89)
+      .setHex(this.weather === 'chuva' ? 0x94a6b8 : this.weather === 'nublado' ? 0x6c8299 : 0x1b4d89)
       .lerp(new THREE.Color(0x132240), nightFactor);
     _skyHorizonCol.copy(skyCol).lerp(targetSmogCol, this.currentSmog * 0.45);
     this.world.updateCinematicEnvironment(
@@ -6661,6 +6858,7 @@ export class GameEngine {
           true,
           trimmed.points,
           this.realCityActive,
+          this.realCityActive ? (x, z) => this.surfaceY(x, z) : undefined,
         );
       } else {
         if (this.deliveryPhase === 'TO_CUSTOMER') {
@@ -6699,6 +6897,7 @@ export class GameEngine {
           true,
           trimmed.points,
           this.realCityActive,
+          this.realCityActive ? (x, z) => this.surfaceY(x, z) : undefined,
         );
       }
     } else if (this.customWaypoint) {
@@ -6731,6 +6930,7 @@ export class GameEngine {
           true,
           trimmed.points,
           this.realCityActive,
+          this.realCityActive ? (x, z) => this.surfaceY(x, z) : undefined,
         );
       }
     } else {
@@ -7169,10 +7369,14 @@ export class GameEngine {
       levelTitle: lvInfo.title,
       nextLevelXp: nextLv ? nextLv.minXp : null,
       currentDistrict: district,
-      currentDistrictName: this.realCityActive ? 'Vista Alegre' : DISTRICT_NAMES[district],
+      currentDistrictName:
+        this.realCityActive && this.realCityManager?.getDistrictAt
+          ? this.realCityManager.getDistrictAt(this.playerX, this.playerZ).label
+          : DISTRICT_NAMES[district],
       currentStreetName: this.getActiveStreetName(this.playerX, this.playerZ),
       realCityActive: this.realCityActive,
       realCityStatus: this.realCityStatus,
+      realCityProgress: this.realCityStatus === 'loading' ? this.realCityProgress : null,
       autopilotActive: this.autopilotActive,
       routeWaypoints:
         this.trimmedRoutePoints.length >= 2
@@ -7199,6 +7403,12 @@ export class GameEngine {
             spawnNearestBldgDist: this.realCityManager?.builtScene?.spawnNearestBldgDist ?? 0,
             visibleChunks: this.realCityManager?.builtScene?.visibleChunks ?? 0,
             totalChunks: this.realCityManager?.builtScene?.totalChunks ?? 0,
+            elevationMeters: Number(this.surfaceY(this.playerX, this.playerZ).toFixed(1)),
+            distRiverMeters: this.realCityManager?.getDistanceToRiver?.(this.playerX, this.playerZ) ?? 999,
+            bridgesCount: this.realCityManager?.cityModel?.bridgesCount ?? 0,
+            elevationSource: this.realCityManager?.cityModel?.elevationSource ?? 'flat',
+            qualityMode: this.getQualityModeLabel(),
+            chunkRadiusMeters: this.getRealCityLodParams().chunkRadius,
           }
         : undefined,
       inVehicle: this.inVehicle,
@@ -7350,7 +7560,119 @@ export class GameEngine {
     return this.cinematicMode;
   }
 
+  private detectMobileViewport(): boolean {
+    if (typeof window === 'undefined') return false;
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = this.container.clientHeight || window.innerHeight;
+    const hasTouch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+    return Math.min(w, h) < 768 || (w < 960 && hasTouch);
+  }
+
+  private getEffectiveQualityTier(): Exclude<GraphicsPreset, 'auto'> {
+    if (this.isSoftwareGl || this.adaptiveForcedLow) return 'low';
+    return this.graphicsSettings.preset === 'auto' ? this.autoTier : this.graphicsSettings.preset;
+  }
+
+  private getQualityModeLabel(): 'Alta' | 'Média' | 'Econômica' {
+    const tier = this.getEffectiveQualityTier();
+    return tier === 'high' ? 'Alta' : tier === 'low' ? 'Econômica' : 'Média';
+  }
+
+  private getRealCityLodParams(): {
+    chunkRadius: number;
+    lodRadius: number;
+    treeRadius: number;
+    maxTrees: number;
+    fogNear: number;
+    fogFar: number;
+  } {
+    const tier = this.getEffectiveQualityTier();
+    if (tier === 'low') {
+      return {
+        chunkRadius: 170,
+        lodRadius: 380,
+        treeRadius: 115,
+        maxTrees: 85,
+        fogNear: 110,
+        fogFar: 235,
+      };
+    }
+    if (this.isMobileViewport) {
+      return {
+        chunkRadius: 170,
+        lodRadius: 430,
+        treeRadius: 135,
+        maxTrees: 120,
+        fogNear: 120,
+        fogFar: 255,
+      };
+    }
+    if (tier === 'medium') {
+      return {
+        chunkRadius: 225,
+        lodRadius: 520,
+        treeRadius: 155,
+        maxTrees: 165,
+        fogNear: 155,
+        fogFar: 360,
+      };
+    }
+    return {
+      chunkRadius: 280,
+      lodRadius: 680,
+      treeRadius: 195,
+      maxTrees: 240,
+      fogNear: 205,
+      fogFar: 520,
+    };
+  }
+
+  private syncRealCityLodAndFog(px = this.playerX, pz = this.playerZ): void {
+    if (!this.realCityActive) return;
+    const p = this.getRealCityLodParams();
+    if (this.scene.fog && this.scene.fog !== this.fog && 'near' in this.scene.fog && 'far' in this.scene.fog) {
+      const linFog = this.scene.fog as THREE.Fog;
+      linFog.near = p.fogNear;
+      linFog.far = p.fogFar;
+    }
+    this.realCityManager?.builtScene?.updateCulling?.(
+      px,
+      pz,
+      p.chunkRadius,
+      p.lodRadius,
+      p.treeRadius,
+      p.maxTrees,
+    );
+  }
+
+  private applyTargetPixelRatio(width: number, height: number): void {
+    const tier = this.getEffectiveQualityTier();
+    const targetDpr = this.isSoftwareGl
+      ? 0.7
+      : tier === 'low'
+        ? Math.min(window.devicePixelRatio || 1, 1.0)
+        : tier === 'medium'
+          ? Math.min(window.devicePixelRatio || 1, this.isMobileViewport ? 1.0 : 1.25)
+          : Math.min(window.devicePixelRatio || 1, this.isMobileViewport ? 1.15 : 1.5);
+    this.renderer.setPixelRatio(targetDpr);
+    if (this.composer) {
+      if ('setPixelRatio' in this.composer && typeof (this.composer as { setPixelRatio?: (r: number) => void }).setPixelRatio === 'function') {
+        (this.composer as { setPixelRatio: (r: number) => void }).setPixelRatio(targetDpr);
+      }
+      this.composer.setSize(width, height);
+    }
+    if (this.bloomPass) {
+      this.bloomPass.setSize(
+        Math.max(1, Math.floor(width * 0.5)),
+        Math.max(1, Math.floor(height * 0.5)),
+      );
+    }
+  }
+
   private getEffectiveGraphics(): Omit<GraphicsSettings, 'preset'> {
+    if (this.adaptiveForcedLow) {
+      return GRAPHICS_PRESET_CONFIGS.low;
+    }
     if (this.graphicsSettings.preset === 'auto') {
       return GRAPHICS_PRESET_CONFIGS[this.autoTier];
     }
@@ -7369,6 +7691,9 @@ export class GameEngine {
   }
 
   public setGraphicsPreset(preset: GraphicsPreset): void {
+    this.adaptiveForcedLow = false;
+    this.lowPerfStreak = 0;
+    this.highPerfStreak = 0;
     if (preset === 'auto') {
       this.graphicsSettings = {
         ...DEFAULT_GRAPHICS_SETTINGS,
@@ -7382,10 +7707,14 @@ export class GameEngine {
       };
     }
     this.applyGraphicsSettings(true);
+    this.syncRealCityLodAndFog();
     this.pushHudSnapshot();
   }
 
   public updateGraphicsSettings(patch: Partial<GraphicsSettings>): void {
+    this.adaptiveForcedLow = false;
+    this.lowPerfStreak = 0;
+    this.highPerfStreak = 0;
     this.graphicsSettings = {
       ...this.graphicsSettings,
       ...patch,
@@ -7393,24 +7722,23 @@ export class GameEngine {
       preset: patch.preset ?? (this.graphicsSettings.preset === 'auto' ? 'medium' : this.graphicsSettings.preset),
     };
     this.applyGraphicsSettings(true);
+    this.syncRealCityLodAndFog();
     this.pushHudSnapshot();
   }
 
   private applyGraphicsSettings(save = false): void {
     const eff = this.getEffectiveGraphics();
-    const allowHeavy = !this.isSoftwareGl && this.cinematicMode;
+    const tier = this.getEffectiveQualityTier();
+    const isEconomic = tier === 'low';
+    const allowHeavy = !this.isSoftwareGl && this.cinematicMode && !isEconomic;
 
-    // Shadows quality & toggle
+    // Shadows quality & toggle (strictly disabled in Econômica)
     const enableShadows = allowHeavy && eff.shadows;
     this.renderer.shadowMap.enabled = enableShadows;
     this.sunLight.castShadow = enableShadows;
 
     const targetMapSize =
-      this.graphicsSettings.preset === 'high' || (this.graphicsSettings.preset === 'auto' && this.autoTier === 'high')
-        ? 2048
-        : this.graphicsSettings.preset === 'medium' || (this.graphicsSettings.preset === 'auto' && this.autoTier === 'medium')
-          ? 1024
-          : 512;
+      tier === 'high' ? 2048 : tier === 'medium' ? 1024 : 512;
 
     if (enableShadows && this.lastShadowMapSize !== targetMapSize) {
       this.lastShadowMapSize = targetMapSize;
@@ -7419,6 +7747,11 @@ export class GameEngine {
       this.sunLight.shadow.map?.dispose();
       this.sunLight.shadow.map = null;
     }
+
+    // DPR 1.0 in Econômica (and <= 1.25 / 1.5 in Média / Alta)
+    const width = this.container.clientWidth || window.innerWidth;
+    const height = this.container.clientHeight || window.innerHeight;
+    this.applyTargetPixelRatio(width, height);
 
     // Planar river reflections (disabled in real city mode where procedural river is hidden)
     const reflRes = targetMapSize >= 2048 ? 512 : 256;
@@ -7429,8 +7762,17 @@ export class GameEngine {
 
     // GPU Particle system
     this.world.setGpuParticles(eff.gpuParticles);
+    if (isEconomic) {
+      this.adaptiveQualityScale = Math.min(this.adaptiveQualityScale, 0.45);
+      this.world.particles.setQualityScale(this.adaptiveQualityScale);
+    }
 
     // Post-processing passes
+    if (isEconomic || !allowHeavy || !eff.bloom) {
+      this.bypassPostProcess = true;
+    } else if (save) {
+      this.bypassPostProcess = false;
+    }
     if (this.bloomPass) {
       this.bloomPass.enabled = allowHeavy && eff.bloom;
     }

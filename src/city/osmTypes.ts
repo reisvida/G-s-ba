@@ -1,5 +1,5 @@
 /**
- * Schema types for the compact Vista Alegre OSM / Overpass dataset
+ * Schema types for the Barra Mansa + Vista Alegre OSM / Overpass dataset
  * and processed runtime city structures.
  */
 
@@ -10,19 +10,23 @@ export interface OsmMeta {
   attribution: string;
   source: string;
   date: string;
+  bounds?: { minX: number; maxX: number; minZ: number; maxZ: number };
 }
 
-// [name, type, width, lanes, points: [x, z][]]
-export type OsmRoadTuple = [string, string, number, number, [number, number][]];
+// [name, type, width, lanes, points: [x, z][], isBridge?]
+export type OsmRoadTuple = [string, string, number, number, [number, number][], boolean?];
 
 // [height, levels, points: [x, z][], addrStreet?, addrHouseNumber?]
 export type OsmBuildingTuple = [number, number, [number, number][], string?, string?];
 
-// [kind, name, points: [x, z][]]
-export type OsmAreaTuple = [string, string, [number, number][]];
+// [kind, name, points: [x, z][], widthMeters?]
+export type OsmAreaTuple = [string, string, [number, number][], number?];
 
 // [x, z]
 export type OsmTreeTuple = [number, number];
+
+// [name, category, x, z]
+export type OsmPoiTuple = [string, string, number, number];
 
 export interface OsmCompactDataset {
   meta: OsmMeta;
@@ -30,6 +34,7 @@ export interface OsmCompactDataset {
   buildings: OsmBuildingTuple[];
   areas: OsmAreaTuple[];
   trees?: OsmTreeTuple[];
+  pois?: OsmPoiTuple[];
 }
 
 export interface RealRoadSegment {
@@ -58,6 +63,8 @@ export interface RealBuilding {
   width: number;
   depth: number;
   height: number;
+  baseY: number;
+  topY: number;
   wallColorHex: number;
   roofColorHex: number;
   streetName: string;
@@ -75,9 +82,11 @@ export interface RealCustomerHouse {
   doorNumber: number;
   address: string;
   district: 'centro' | 'vila_nova' | 'jardim' | 'industrial' | 'morro';
+  districtLabel: string;
   dropX: number;
   dropZ: number;
   accessNodeId: string;
+  crossesBridge?: boolean;
 }
 
 export interface CityGraphNode {
@@ -105,6 +114,8 @@ export interface RealCityModel {
   spawnPos: { x: number; z: number; yaw: number; streetName: string };
   attribution: string;
   bounds: { minX: number; maxX: number; minZ: number; maxZ: number };
+  elevationSource: string;
+  bridgesCount: number;
 }
 
 export interface CityAuditResult {

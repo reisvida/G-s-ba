@@ -1,16 +1,31 @@
-import { CityAuditResult, OsmCompactDataset, RealCityModel, RealCustomerHouse, RealRoadSegment } from './osmTypes';
+import {
+  applyRoadCorridorFlattening,
+  buildElevationModel,
+  ElevationModel,
+  loadBarraMansaElevation,
+} from './elevationLoader';
+import {
+  CityAuditResult,
+  OsmCompactDataset,
+  RealCityModel,
+  RealCustomerHouse,
+  RealRoadSegment,
+} from './osmTypes';
 import { loadVistaAlegreOsmData, loadVistaAlegreOsmSync, OsmLoadSource } from './osmDataLoader';
 import { RealRoadGraph } from './roadGraph';
 import { RealCityCollisionSystem } from './spatialCollision';
-import { buildRealCityScene, BuiltRealCityScene } from './realCityBuilder';
+import {
+  buildRealCityScene,
+  BuiltRealCityScene,
+  getBarraMansaDistrictInfo,
+} from './realCityBuilder';
 import { isAuditUrlEnabled, mountAuditOverlay, runCityAudit } from './auditCity';
 import type { WorldPOI } from '../types/game';
 
 /**
- * Coordinates the real Vista Alegre OSM city lifecycle:
- * synchronous frame-1 startup via cached/embedded OSM data + optional async refresh,
- * graph building, collision pruning, 3D scene creation, routing, address generation,
- * minimap synchronization, and fallback safety.
+ * Coordinates the Barra Mansa + Vista Alegre real 3D city lifecycle:
+ * OSM Overpass -> Real Elevation (Terrarium / Open-Meteo / Flat fallback) ->
+ * Graph + River/Bridges -> Collision & Terrain Seating -> Chunked 3D Scene & LOD.
  */
 export class RealCityManager {
   private static instance: RealCityManager | null = null;
@@ -19,6 +34,7 @@ export class RealCityManager {
   public loadSource: OsmLoadSource = 'fallback_procedural';
   public cityModel: RealCityModel | null = null;
   public builtScene: BuiltRealCityScene | null = null;
+  public elevationModel: ElevationModel | null = null;
   public roadGraph = new RealRoadGraph();
   public collisionSystem = new RealCityCollisionSystem();
   public auditResult: CityAuditResult | null = null;
@@ -31,9 +47,6 @@ export class RealCityManager {
     return RealCityManager.instance;
   }
 
-  /**
-   * Synchronous initialization for immediate Frame #1 mounting (zero race condition).
-   */
   public initializeSync(): boolean {
     if (this.isLoaded) return true;
     const { data, source } = loadVistaAlegreOsmSync();
@@ -42,27 +55,64 @@ export class RealCityManager {
       this.auditResult = runCityAudit(null, this.roadGraph, this.collisionSystem, undefined, 'fallback_procedural');
       return false;
     }
-    return this.mountDataset(data, source);
+    const flatElev = buildElevationModel(
+      {
+        version: 1,
+        savedAt: Date.now(),
+        source: 'flat_fallback',
+        minX: -960,
+        maxX: 3080,
+        minZ: -580,
+        maxZ: 3980,
+        cols: 12,
+        rows: 12,
+        elevationsMeters: new Array(144).fill(0),
+      },
+      false,
+    );
+    return this.mountDataset(data, source, flatElev);
   }
 
-  public async initialize(): Promise<boolean> {
-    if (this.isLoaded) return true;
+  public async initialize(
+    onProgress?: (pct: number, label: string) => void,
+  ): Promise<boolean> {
+    if (this.isLoaded) {
+      onProgress?.(100, 'Barra Mansa pronta!');
+      return true;
+    }
     if (this.loadPromise) return this.loadPromise;
 
     this.loadPromise = (async () => {
       try {
-        const { data, source } = await loadVistaAlegreOsmData();
+        onProgress?.(6, 'Iniciando mapa 3D de Barra Mansa…');
+        const [{ data, source }, elevRes] = await Promise.all([
+          loadVistaAlegreOsmData(onProgress),
+          loadBarraMansaElevation(onProgress),
+        ]);
+
         if (!data || !data.roads || !data.buildings) {
           console.warn('[RealCityManager] OSM data unavailable, activating procedural fallback.');
           this.loadSource = 'fallback_procedural';
           this.auditResult = runCityAudit(null, this.roadGraph, this.collisionSystem, undefined, 'fallback_procedural');
+          onProgress?.(100, 'Modo alternativo pronto');
           return false;
         }
-        return this.mountDataset(data, source);
+
+        onProgress?.(74, 'Processando relevo, rio e pontes…');
+        const riverPolys = data.areas
+          .filter((a) => a[0] === 'river' && a[2].length >= 2)
+          .map((a) => ({ pts: a[2], width: a[3] && a[3] > 0 ? a[3] : 24 }));
+        const elevation = buildElevationModel(elevRes.grid, elevRes.cached, riverPolys);
+
+        onProgress?.(86, 'Construindo bairros e vias 3D…');
+        const ok = this.mountDataset(data, source, elevation);
+        onProgress?.(100, 'Barra Mansa 3D carregada!');
+        return ok;
       } catch (err) {
         console.error('[RealCityManager] Error initializing real city:', err);
         this.loadSource = 'fallback_procedural';
         this.auditResult = runCityAudit(null, this.roadGraph, this.collisionSystem, undefined, 'fallback_procedural');
+        onProgress?.(100, 'Modo alternativo pronto');
         return false;
       }
     })();
@@ -70,7 +120,11 @@ export class RealCityManager {
     return this.loadPromise;
   }
 
-  private mountDataset(data: OsmCompactDataset, source: OsmLoadSource): boolean {
+  private mountDataset(
+    data: OsmCompactDataset,
+    source: OsmLoadSource,
+    elevation: ElevationModel,
+  ): boolean {
     const graphResult = this.roadGraph.buildFromOsm(data);
     if (graphResult.mainSegments.length < 15 || graphResult.nodesMap.size < 12) {
       console.warn('[RealCityManager] Grafo OSM insuficiente — mantendo fallback procedural.');
@@ -78,8 +132,10 @@ export class RealCityManager {
       return false;
     }
 
-    const collisionResult = this.collisionSystem.init(data, graphResult.segments);
-    const built = buildRealCityScene(data, this.roadGraph, this.collisionSystem);
+    const flattenedElevation = applyRoadCorridorFlattening(elevation, graphResult.segments);
+    this.elevationModel = flattenedElevation;
+    const collisionResult = this.collisionSystem.init(data, graphResult.segments, flattenedElevation);
+    const built = buildRealCityScene(data, this.roadGraph, this.collisionSystem, flattenedElevation);
     if (built.customers.length < 4) {
       console.warn('[RealCityManager] Poucos clientes alcançáveis no grafo OSM — mantendo fallback.');
       this.loadSource = 'fallback_procedural';
@@ -88,11 +144,11 @@ export class RealCityManager {
 
     this.builtScene = built;
 
-    const bounds = {
-      minX: -580,
-      maxX: 580,
-      minZ: -580,
-      maxZ: 580,
+    const bounds = data.meta.bounds ?? {
+      minX: -760,
+      maxX: 2860,
+      minZ: -380,
+      maxZ: 3740,
     };
 
     this.cityModel = {
@@ -110,8 +166,10 @@ export class RealCityManager {
       totalComponentsCount: graphResult.componentsCount,
       depotPos: this.builtScene.depotPos,
       spawnPos: this.builtScene.spawnPos,
-      attribution: 'Vista Alegre • dados © OpenStreetMap',
+      attribution: 'Barra Mansa • © OpenStreetMap',
       bounds,
+      elevationSource: `${elevation.source}${elevation.cached ? ' (cache)' : ''}`,
+      bridgesCount: graphResult.bridgesCount,
     };
 
     this.loadSource = source;
@@ -126,7 +184,7 @@ export class RealCityManager {
     );
 
     console.log(
-      `[RealCityManager] Vista Alegre OSM mounted (${this.cityModel.buildings.length} buildings, ${this.cityModel.mainRoads.length} main segments, ${this.cityModel.customers.length} reachable customers, source: ${source}).`,
+      `[RealCityManager] Barra Mansa OSM mounted (${this.cityModel.buildings.length} buildings, ${this.cityModel.mainRoads.length} main segments, ${graphResult.bridgesCount} bridge segs, ${this.cityModel.customers.length} customers, source: ${source}, elev: ${this.cityModel.elevationSource}).`,
     );
     return true;
   }
@@ -136,7 +194,7 @@ export class RealCityManager {
     this.auditResult.performance.drawCalls = calls;
     this.auditResult.performance.triangles = triangles;
     this.auditResult.performance.estimatedFps = fps;
-    this.auditResult.performance.drawCallsTargetMet = calls < 300;
+    this.auditResult.performance.drawCallsTargetMet = calls < 200;
     if (isAuditUrlEnabled()) {
       mountAuditOverlay(this.auditResult);
     }
@@ -156,6 +214,57 @@ export class RealCityManager {
 
   public getCollisionSystem(): RealCityCollisionSystem {
     return this.collisionSystem;
+  }
+
+  public getSurfaceY(x: number, z: number): number {
+    if (this.builtScene) {
+      return this.builtScene.getSurfaceY(x, z);
+    }
+    if (this.elevationModel) {
+      return this.elevationModel.sampleTerrainY(x, z) + 0.16;
+    }
+    return 0.16;
+  }
+
+  public getSurfaceNormal(x: number, z: number): [number, number, number] {
+    if (this.roadGraph.isPointOnBridge(x, z)) {
+      return [0, 1, 0];
+    }
+    if (this.elevationModel) {
+      return this.elevationModel.sampleNormal(x, z);
+    }
+    return [0, 1, 0];
+  }
+
+  public getDistanceToRiver(x: number, z: number): number {
+    return this.collisionSystem.getDistanceToRiver(x, z);
+  }
+
+  public isInsideRiverWater(x: number, z: number): boolean {
+    if (this.roadGraph.isPointOnBridge(x, z)) return false;
+    return this.collisionSystem.isInsideRiverWater(x, z);
+  }
+
+  public doesRouteCrossBridge(points: [number, number][]): boolean {
+    return this.roadGraph.doesRouteCrossBridge(points);
+  }
+
+  public getDistrictAt(x: number, z: number): {
+    district: RealCustomerHouse['district'];
+    label: string;
+  } {
+    return getBarraMansaDistrictInfo(x, z);
+  }
+
+  public getWorldBounds(): { minX: number; maxX: number; minZ: number; maxZ: number } {
+    return (
+      this.cityModel?.bounds ?? {
+        minX: -760,
+        maxX: 2860,
+        minZ: -380,
+        maxZ: 3740,
+      }
+    );
   }
 
   public getCustomerHouses(): RealCustomerHouse[] {
@@ -195,13 +304,7 @@ export class RealCityManager {
     toX: number,
     toZ: number,
   ): [number, number][] {
-    if (this.isRealCityActive()) {
-      return this.roadGraph.findPathPoints(fromX, fromZ, toX, toZ);
-    }
-    return [
-      [fromX, fromZ],
-      [toX, toZ],
-    ];
+    return this.findGpsRoutePointsWithLength(fromX, fromZ, toX, toZ).points;
   }
 
   public findGpsRoutePointsWithLength(
@@ -209,9 +312,23 @@ export class RealCityManager {
     fromZ: number,
     toX: number,
     toZ: number,
-  ): { points: [number, number][]; lengthMeters: number; found: boolean } {
+  ): { points: [number, number][]; lengthMeters: number; found: boolean; crossesBridge: boolean } {
     if (this.isRealCityActive()) {
-      return this.roadGraph.findPathPointsWithLength(fromX, fromZ, toX, toZ);
+      const raw = this.roadGraph.findPathPointsWithLength(fromX, fromZ, toX, toZ);
+      const safePoints = this.collisionSystem.sanitizeRoute(raw.points, this.roadGraph);
+      let lengthMeters = 0;
+      for (let i = 0; i < safePoints.length - 1; i++) {
+        lengthMeters += Math.hypot(
+          safePoints[i + 1][0] - safePoints[i][0],
+          safePoints[i + 1][1] - safePoints[i][1],
+        );
+      }
+      return {
+        points: safePoints,
+        lengthMeters: Number(lengthMeters.toFixed(1)),
+        found: raw.found,
+        crossesBridge: this.roadGraph.doesRouteCrossBridge(safePoints),
+      };
     }
     return {
       points: [
@@ -220,6 +337,7 @@ export class RealCityManager {
       ],
       lengthMeters: Math.hypot(toX - fromX, toZ - fromZ),
       found: false,
+      crossesBridge: false,
     };
   }
 
@@ -265,6 +383,6 @@ export class RealCityManager {
   }
 
   public getAttribution(): string {
-    return 'Vista Alegre • dados © OpenStreetMap';
+    return 'Barra Mansa • © OpenStreetMap';
   }
 }
