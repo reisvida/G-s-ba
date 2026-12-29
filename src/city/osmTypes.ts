@@ -15,8 +15,8 @@ export interface OsmMeta {
 // [name, type, width, lanes, points: [x, z][]]
 export type OsmRoadTuple = [string, string, number, number, [number, number][]];
 
-// [height, levels, points: [x, z][]]
-export type OsmBuildingTuple = [number, number, [number, number][]];
+// [height, levels, points: [x, z][], addrStreet?, addrHouseNumber?]
+export type OsmBuildingTuple = [number, number, [number, number][], string?, string?];
 
 // [kind, name, points: [x, z][]]
 export type OsmAreaTuple = [string, string, [number, number][]];
@@ -62,6 +62,8 @@ export interface RealBuilding {
   roofColorHex: number;
   streetName: string;
   doorNumber: number;
+  addrStreet?: string;
+  addrHouseNumber?: string;
   isCommercial: boolean;
 }
 
@@ -107,7 +109,7 @@ export interface RealCityModel {
 
 export interface CityAuditResult {
   osmLoaded: boolean;
-  source: 'local' | 'remote' | 'cache' | 'embedded' | 'fallback_procedural';
+  source: 'overpass' | 'local' | 'remote' | 'cache' | 'embedded' | 'fallback_procedural';
   totalOsmRoads: number;
   totalOsmBuildings: number;
   removedBuildingOverlaps: number;

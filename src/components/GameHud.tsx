@@ -92,22 +92,38 @@ export const GameHud: React.FC<GameHudProps> = ({
       )}
 
       {/* TOP PERIMETER ROW */}
-      <div className="flex items-start justify-between gap-2 xl:gap-4 relative z-30">
+      <div className="flex flex-wrap xl:flex-nowrap items-start justify-between gap-2 xl:gap-4 relative z-30">
         {/* Top-Left: Minimap + Cash + Level + Time/Weather */}
-        <div className="flex items-start gap-2 xl:gap-3.5 pointer-events-auto min-w-0">
-          <Minimap
-            playerX={hud.playerPos.x}
-            playerZ={hud.playerPos.z}
-            playerYaw={hud.playerPos.yaw}
-            trafficDots={hud.trafficDots}
-            remotePlayerDots={hud.remotePlayerDots}
-            activeOrder={hud.activeOrder}
-            deliveryPhase={hud.deliveryPhase}
-            customWaypoint={hud.customWaypoint}
-            districtName={hud.currentDistrictName}
-            streetName={hud.currentStreetName}
-            parkedVehicles={hud.parkedVehicles}
-          />
+        <div className="order-1 flex items-start gap-2 xl:gap-3.5 pointer-events-auto min-w-0">
+          <div className="flex flex-col items-center">
+            <Minimap
+              playerX={hud.playerPos.x}
+              playerZ={hud.playerPos.z}
+              playerYaw={hud.playerPos.yaw}
+              trafficDots={hud.trafficDots}
+              remotePlayerDots={hud.remotePlayerDots}
+              activeOrder={hud.activeOrder}
+              deliveryPhase={hud.deliveryPhase}
+              customWaypoint={hud.customWaypoint}
+              districtName={hud.currentDistrictName}
+              streetName={hud.currentStreetName}
+              parkedVehicles={hud.parkedVehicles}
+              realCityActive={hud.realCityActive}
+              routeWaypoints={hud.routeWaypoints}
+              mapRoads={hud.mapRoads}
+              mapDepotPos={hud.mapDepotPos}
+              mapPois={hud.mapPois}
+            />
+            {hud.realCityActive ? (
+              <div className="mt-0.5 px-1.5 py-0.5 rounded bg-slate-950/80 border border-white/10 text-[8.5px] text-slate-300 whitespace-nowrap leading-none">
+                Vista Alegre • dados © OpenStreetMap
+              </div>
+            ) : hud.realCityStatus === 'loading' ? (
+              <div className="mt-0.5 px-1.5 py-0.5 rounded bg-sky-950/85 border border-sky-400/35 text-[8.5px] text-sky-200 whitespace-nowrap leading-none">
+                Carregando Vista Alegre…
+              </div>
+            ) : null}
+          </div>
 
           <div className="rounded-xl bg-slate-950/90 border border-white/15 px-2.5 xl:px-3.5 py-1.5 xl:py-2.5 shadow-lg space-y-1 xl:space-y-1.5 w-[116px] xl:w-auto xl:min-w-[168px]">
             {/* Cash Readout */}
@@ -151,10 +167,10 @@ export const GameHud: React.FC<GameHudProps> = ({
           </div>
         </div>
 
-        {/* Top-Center: Active Delivery Objective Strip */}
-        <div className="hidden md:flex flex-col items-center gap-1.5">
+        {/* Top-Center: Active Delivery Objective Strip (drops neatly below top row when < xl to prevent overlap) */}
+        <div className="hidden md:flex order-3 xl:order-2 w-full xl:w-auto flex-col items-center gap-1.5">
           {hud.activeOrder ? (
-            <div className="rounded-xl bg-slate-950/90 border border-amber-500/40 px-3 py-1.5 xl:px-5 xl:py-2.5 shadow-lg flex items-center gap-3 xl:gap-6">
+            <div className="rounded-xl bg-slate-950/90 border border-amber-500/40 px-3 py-1.5 xl:px-5 xl:py-2.5 shadow-lg flex items-center gap-3 xl:gap-6 max-w-full">
               <div>
                 <div className="text-[9px] xl:text-[10px] font-bold tracking-wider text-amber-400">
                   {hud.deliveryPhase === 'TO_DEPOT'
@@ -278,7 +294,7 @@ export const GameHud: React.FC<GameHudProps> = ({
         </div>
 
         {/* Top-Right: Smartphone, Leaderboard, Camera, Audio, Fullscreen & Pause Buttons */}
-        <div className="flex items-center gap-1.5 xl:gap-2 pointer-events-auto shrink-0 z-30">
+        <div className="order-2 xl:order-3 flex items-center gap-1.5 xl:gap-2 pointer-events-auto shrink-0 z-30">
           <button
             type="button"
             onClick={(e) => {

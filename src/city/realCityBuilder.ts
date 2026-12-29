@@ -28,27 +28,6 @@ const CLIENT_FIRST_NAMES = [
   'Padaria Pão Dourado', 'Mercado Vista Alegre', 'Restaurante Central', 'Oficina do Beto',
 ];
 
-function computeYawAlongNearestSegment(roadGraph: RealRoadGraph, x: number, z: number): number {
-  let bestDist = Infinity;
-  let bestYaw = 0.57;
-  for (let i = 0; i < roadGraph.mainSegments.length; i++) {
-    const s = roadGraph.mainSegments[i];
-    const dx = s.x2 - s.x1;
-    const dz = s.z2 - s.z1;
-    const lenSq = dx * dx + dz * dz;
-    if (lenSq < 0.01) continue;
-    const t = Math.max(0, Math.min(1, ((x - s.x1) * dx + (z - s.z1) * dz) / lenSq));
-    const px = s.x1 + dx * t;
-    const pz = s.z1 + dz * t;
-    const d = Math.hypot(x - px, z - pz);
-    if (d < bestDist) {
-      bestDist = d;
-      bestYaw = Math.atan2(dx, dz);
-    }
-  }
-  return bestYaw;
-}
-
 /**
  * 5) AGENTE PERFORMANCE & 3D RENDERING:
  * Merges the ~3724 buildings into grouped BufferGeometries by material palette,
@@ -215,8 +194,8 @@ export function buildRealCityScene(
   asphaltGeo.setIndex(asphaltIndices);
 
   const asphaltMat = new THREE.MeshStandardMaterial({
-    color: 0x3b4252,
-    roughness: 0.84,
+    color: 0x4b5563,
+    roughness: 0.82,
     metalness: 0.06,
     side: THREE.DoubleSide,
     polygonOffset: true,
@@ -557,21 +536,29 @@ export function buildRealCityScene(
   rootGroup.add(treesMesh);
 
   // --- 5. DEPÓSITO SÃO JORGE (VISTA ALEGRE) & 3D AVENUE SIGNS ---
+  const clearSpawn = roadGraph.findClearRoadSpawn(1.7, 3.0, (x, z, r) =>
+    collisionSystem.checkCircle(x, z, r),
+  );
+  const depotX = clearSpawn.x;
+  const depotZ = clearSpawn.z;
+  const depotYaw = clearSpawn.yaw;
+  const depotStreet = clearSpawn.streetName || 'Avenida Cristiano dos Reis Meirelles Filho';
+
   const depotPos = {
-    x: 1.7,
-    z: 3.0,
-    yaw: computeYawAlongNearestSegment(roadGraph, 1.7, 3.0),
-    streetName: 'Avenida Cristiano dos Reis Meirelles Filho',
+    x: depotX,
+    z: depotZ,
+    yaw: depotYaw,
+    streetName: depotStreet,
   };
 
   const spawnPos = {
-    x: 1.7,
-    z: 3.0,
-    yaw: depotPos.yaw,
-    streetName: 'Avenida Cristiano dos Reis Meirelles Filho',
+    x: depotX,
+    z: depotZ,
+    yaw: depotYaw,
+    streetName: depotStreet,
   };
 
-  // Visual Depósito São Jorge bay ring & totem right on Av. Cristiano (no invisible collider)
+  // Visual Depósito São Jorge bay ring & totem beside the road (strictly off the asphalt lane)
   const depotMarkerGroup = new THREE.Group();
   depotMarkerGroup.position.set(depotPos.x, 0.08, depotPos.z);
 
@@ -580,21 +567,26 @@ export function buildRealCityScene(
     new THREE.MeshBasicMaterial({ color: 0x06b6d4, side: THREE.DoubleSide }),
   );
   bayRing.rotation.x = -Math.PI / 2;
-  bayRing.position.set(-4.2, 0.02, 2.5);
+  bayRing.position.set(0, 0.03, 0);
   depotMarkerGroup.add(bayRing);
+
+  const sideOffset = Math.max(5.5, clearSpawn.width * 0.5 + 1.8);
+  const totemX = Math.cos(depotYaw) * sideOffset;
+  const totemZ = -Math.sin(depotYaw) * sideOffset;
 
   const depotTotem = new THREE.Mesh(
     new THREE.BoxGeometry(0.45, 3.4, 0.45),
     new THREE.MeshStandardMaterial({ color: 0xea580c, roughness: 0.45 }),
   );
-  depotTotem.position.set(-5.8, 1.7, 3.2);
+  depotTotem.position.set(totemX, 1.7, totemZ);
   depotMarkerGroup.add(depotTotem);
 
   const depotTop = new THREE.Mesh(
     new THREE.BoxGeometry(1.8, 0.7, 0.25),
     new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.4 }),
   );
-  depotTop.position.set(-5.8, 3.55, 3.2);
+  depotTop.position.set(totemX, 3.55, totemZ);
+  depotTop.rotation.y = depotYaw;
   depotMarkerGroup.add(depotTop);
   rootGroup.add(depotMarkerGroup);
 
@@ -719,8 +711,9 @@ export function buildRealCityScene(
     if (routeCheck.length === 0) return;
 
     const streetName =
+      b.addrStreet ||
       roadGraph.getStreetNameAt(nearestNode.x, nearestNode.z) ||
-      'Avenida Cristiano dos Reis Meirelles Filho';
+      depotStreet;
     const clientName = `${CLIENT_FIRST_NAMES[customers.length % CLIENT_FIRST_NAMES.length]}`;
     const doorNumber = b.doorNumber;
 

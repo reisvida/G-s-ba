@@ -13,7 +13,7 @@ export function runCityAudit(
   roadGraph: RealRoadGraph,
   collisionSystem: RealCityCollisionSystem,
   rendererInfo?: { calls: number; triangles: number; fps: number },
-  loadSource: OsmLoadSource = 'embedded',
+  loadSource: OsmLoadSource = 'overpass',
 ): CityAuditResult {
   const warnings: string[] = [];
 

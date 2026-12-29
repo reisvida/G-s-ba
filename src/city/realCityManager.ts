@@ -72,8 +72,21 @@ export class RealCityManager {
 
   private mountDataset(data: OsmCompactDataset, source: OsmLoadSource): boolean {
     const graphResult = this.roadGraph.buildFromOsm(data);
+    if (graphResult.mainSegments.length < 15 || graphResult.nodesMap.size < 12) {
+      console.warn('[RealCityManager] Grafo OSM insuficiente — mantendo fallback procedural.');
+      this.loadSource = 'fallback_procedural';
+      return false;
+    }
+
     const collisionResult = this.collisionSystem.init(data, graphResult.segments);
-    this.builtScene = buildRealCityScene(data, this.roadGraph, this.collisionSystem);
+    const built = buildRealCityScene(data, this.roadGraph, this.collisionSystem);
+    if (built.customers.length < 4) {
+      console.warn('[RealCityManager] Poucos clientes alcançáveis no grafo OSM — mantendo fallback.');
+      this.loadSource = 'fallback_procedural';
+      return false;
+    }
+
+    this.builtScene = built;
 
     const bounds = {
       minX: -580,
@@ -97,7 +110,7 @@ export class RealCityManager {
       totalComponentsCount: graphResult.componentsCount,
       depotPos: this.builtScene.depotPos,
       spawnPos: this.builtScene.spawnPos,
-      attribution: '© OpenStreetMap contributors · ODbL',
+      attribution: 'Vista Alegre • dados © OpenStreetMap',
       bounds,
     };
 
@@ -153,6 +166,22 @@ export class RealCityManager {
     return this.builtScene?.realPois ?? [];
   }
 
+  public getDepotPos(): { x: number; z: number; yaw: number; streetName: string } | null {
+    return this.builtScene?.depotPos ?? null;
+  }
+
+  public getSpawnPos(): { x: number; z: number; yaw: number; streetName: string } | null {
+    return this.builtScene?.spawnPos ?? null;
+  }
+
+  public snapToNearestRoad(
+    x: number,
+    z: number,
+  ): { x: number; z: number; yaw: number; streetName: string; dist: number; width: number } | null {
+    if (!this.isRealCityActive()) return null;
+    return this.roadGraph.snapToNearestRoad(x, z, true);
+  }
+
   public getStreetNameAt(x: number, z: number): string {
     if (this.isRealCityActive()) {
       return this.roadGraph.getStreetNameAt(x, z);
@@ -175,6 +204,25 @@ export class RealCityManager {
     ];
   }
 
+  public findGpsRoutePointsWithLength(
+    fromX: number,
+    fromZ: number,
+    toX: number,
+    toZ: number,
+  ): { points: [number, number][]; lengthMeters: number; found: boolean } {
+    if (this.isRealCityActive()) {
+      return this.roadGraph.findPathPointsWithLength(fromX, fromZ, toX, toZ);
+    }
+    return {
+      points: [
+        [fromX, fromZ],
+        [toX, toZ],
+      ],
+      lengthMeters: Math.hypot(toX - fromX, toZ - fromZ),
+      found: false,
+    };
+  }
+
   public getMinimapRoads(): RealRoadSegment[] {
     if (this.isRealCityActive() && this.cityModel) {
       return this.cityModel.roads;
@@ -182,7 +230,34 @@ export class RealCityManager {
     return [];
   }
 
+  public getMinimapData(): {
+    roads: { x1: number; z1: number; x2: number; z2: number; width: number; isBridge?: boolean; surface?: string }[];
+    depotPos: { x: number; z: number } | null;
+    pois: { type: string; x: number; z: number }[];
+  } {
+    if (!this.isRealCityActive() || !this.cityModel) {
+      return { roads: [], depotPos: null, pois: [] };
+    }
+    return {
+      roads: this.cityModel.roads.map((s) => ({
+        x1: s.x1,
+        z1: s.z1,
+        x2: s.x2,
+        z2: s.z2,
+        width: s.width,
+        isBridge: s.isBridge,
+        surface: s.type === 'footway' || s.type === 'path' ? 'alley' : 'asphalt',
+      })),
+      depotPos: { x: this.cityModel.depotPos.x, z: this.cityModel.depotPos.z },
+      pois: (this.builtScene?.realPois ?? []).map((p) => ({
+        type: p.type,
+        x: p.x,
+        z: p.z,
+      })),
+    };
+  }
+
   public getAttribution(): string {
-    return '© OpenStreetMap contributors · ODbL';
+    return 'Vista Alegre • dados © OpenStreetMap';
   }
 }

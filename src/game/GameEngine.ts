@@ -123,10 +123,10 @@ const _skyHorizonCol = new THREE.Color(0x9bc7f0);
 const _sunDayCol = new THREE.Color(0xfff1d6);
 const _sunSunsetCol = new THREE.Color(0xff9442);
 const _sunNightCol = new THREE.Color(0x93b5e1);
-const _hemiDaySkyCol = new THREE.Color(0xa6d8ff);
-const _hemiNightSkyCol = new THREE.Color(0x1c2b4a);
-const _hemiDayGroundCol = new THREE.Color(0x52453b);
-const _hemiNightGroundCol = new THREE.Color(0x101826);
+const _hemiDaySkyCol = new THREE.Color(0xcce8ff);
+const _hemiNightSkyCol = new THREE.Color(0x3a5278);
+const _hemiDayGroundCol = new THREE.Color(0x7c8276);
+const _hemiNightGroundCol = new THREE.Color(0x334155);
 
 // 6. COLOR GRADING — Filmic S-curve contrast, warm highlights / cool shadows split toning & soft vignette
 const CinematicColorGradingShader = {
@@ -364,6 +364,24 @@ export class GameEngine {
   private cinematicMode = true;
   private currentNightFactor = 0;
   private renderElapsed = 0;
+  private ambientLight: THREE.AmbientLight;
+
+  // Optional Real OSM City (Vista Alegre, Barra Mansa/RJ) — loaded strictly via dynamic import()
+  private realCityManager: any = null;
+  private realCityActive = false;
+  private realCityStatus: 'loading' | 'real' | 'fallback' = 'loading';
+  private autopilotActive = false;
+  private realCityLoadTimer: number | null = null;
+  private lastRoutePoints: [number, number][] = [];
+  private lastRouteKey = '';
+  private lastRouteFromX = 0;
+  private lastRouteFromZ = 0;
+  private lastRouteLengthMeters = 0;
+  private minimapCache: {
+    roads: { x1: number; z1: number; x2: number; z2: number; width: number; isBridge?: boolean; surface?: string }[];
+    depotPos: { x: number; z: number } | null;
+    pois: { type: string; x: number; z: number }[];
+  } | null = null;
 
   // Game Mode & Progression State
   private mode: GameStateMode = 'TITLE_MENU';
@@ -559,6 +577,16 @@ export class GameEngine {
     this.callbacks = callbacks;
     this.audio = new AudioEngine();
     this.testAgents = new TestAgentsEngine(this);
+    this.autopilotActive = (() => {
+      if (typeof window === 'undefined') return false;
+      try {
+        const host = window.location.hostname || '';
+        if (host.endsWith('.web.app') || host.endsWith('.firebaseapp.com')) return false;
+        return new URLSearchParams(window.location.search).get('autopilot') === '1';
+      } catch {
+        return false;
+      }
+    })();
 
     // 1. Software WebGL Detection (Three.js Skill Standard)
     this.isSoftwareGl = (() => {
@@ -582,7 +610,7 @@ export class GameEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.toneMappingExposure = 1.12;
     this.renderer.setPixelRatio(
       this.isSoftwareGl ? 0.7 : Math.min(window.devicePixelRatio, 2),
     );
@@ -627,11 +655,14 @@ export class GameEngine {
       this.scene.environment = this.cinematicEnvTex;
     }
 
-    // 4. Balanced Warm/Cool 3-Point Outdoor Lighting Rig
+    // 4. Balanced Warm/Cool 3-Point Outdoor Lighting Rig (always legible at dawn/day/night)
+    this.ambientLight = new THREE.AmbientLight(0xe0f2fe, 0.34);
+    this.scene.add(this.ambientLight);
+
     this.hemiLight = new THREE.HemisphereLight(
-      0xbae6fd,
-      0x78553a,
-      this.isSoftwareGl ? 1.05 : 0.75,
+      0xcce8ff,
+      0x7c8276,
+      this.isSoftwareGl ? 1.2 : 1.05,
     );
     this.scene.add(this.hemiLight);
 
@@ -751,6 +782,193 @@ export class GameEngine {
 
     // 12. Async Blender GLB preload (non-blocking; uses procedural fallback if no .glb files exist)
     void this.preloadBlenderAssets();
+
+    // 13. Schedule async dynamic load of real Vista Alegre OSM city (never blocks menu/Frame 1)
+    this.scheduleRealCityLoad();
+  }
+
+  private surfaceY(x: number, z: number): number {
+    return this.realCityActive ? 0.06 : groundHeightAt(x, z);
+  }
+
+  private getActiveDepotPos(): { x: number; z: number; yaw: number; streetName: string } {
+    if (this.realCityActive && this.realCityManager) {
+      const dp = this.realCityManager.getDepotPos?.();
+      if (dp) return dp;
+    }
+    return {
+      x: DEPOT_SPAWN_X,
+      z: DEPOT_SPAWN_Z,
+      yaw: DEPOT_SPAWN_YAW,
+      streetName: getStreetNameAt(DEPOT_SPAWN_X, DEPOT_SPAWN_Z),
+    };
+  }
+
+  private getActiveDepotMarkerPos(): { x: number; z: number } {
+    if (this.realCityActive && this.realCityManager) {
+      const dp = this.realCityManager.getDepotPos?.();
+      if (dp) return { x: dp.x, z: dp.z };
+    }
+    return { x: -120, z: 91 };
+  }
+
+  private getActivePois(): typeof WORLD_POIS {
+    if (this.realCityActive && this.realCityManager) {
+      const realPois = this.realCityManager.getRealPois?.();
+      if (Array.isArray(realPois) && realPois.length > 0) return realPois;
+    }
+    return WORLD_POIS;
+  }
+
+  private getActiveStreetName(x: number, z: number): string {
+    if (this.realCityActive && this.realCityManager) {
+      const realName = this.realCityManager.getStreetNameAt?.(x, z);
+      if (realName && typeof realName === 'string') return realName;
+    }
+    return getStreetNameAt(x, z);
+  }
+
+  private computeRoute(
+    fromX: number,
+    fromZ: number,
+    toX: number,
+    toZ: number,
+    forceRefresh = false,
+  ): { points: [number, number][]; lengthMeters: number } {
+    const key = `${Math.round(toX)},${Math.round(toZ)},${this.realCityActive ? 'r' : 'p'}`;
+    const moved = Math.hypot(fromX - this.lastRouteFromX, fromZ - this.lastRouteFromZ);
+    if (!forceRefresh && key === this.lastRouteKey && moved < 5.5 && this.lastRoutePoints.length >= 2) {
+      return { points: this.lastRoutePoints, lengthMeters: this.lastRouteLengthMeters };
+    }
+
+    let result: { points: [number, number][]; lengthMeters: number };
+    if (this.realCityActive && this.realCityManager?.findGpsRoutePointsWithLength) {
+      result = this.realCityManager.findGpsRoutePointsWithLength(fromX, fromZ, toX, toZ);
+    } else {
+      result = this.navGraph.findPathPointsWithLength(fromX, fromZ, toX, toZ);
+    }
+
+    this.lastRouteKey = key;
+    this.lastRouteFromX = fromX;
+    this.lastRouteFromZ = fromZ;
+    this.lastRoutePoints = result.points;
+    this.lastRouteLengthMeters = result.lengthMeters;
+    return result;
+  }
+
+  private scheduleRealCityLoad(): void {
+    if (typeof window === 'undefined') return;
+    this.realCityLoadTimer = window.setTimeout(() => {
+      this.realCityLoadTimer = null;
+      void this.loadRealCityAsync();
+    }, 150);
+  }
+
+  private async loadRealCityAsync(): Promise<void> {
+    if (this.disposed || this.realCityActive) return;
+    this.realCityStatus = 'loading';
+    this.pushHudSnapshot();
+    try {
+      const mod = await import('../city/realCityManager');
+      if (this.disposed) return;
+      const mgr = mod.RealCityManager.getInstance();
+      const ok = await mgr.initialize();
+      if (this.disposed) return;
+      if (!ok || !mgr.isRealCityActive() || !mgr.builtScene || !mgr.cityModel) {
+        console.warn('[GameEngine] Vista Alegre OSM indisponível — mantendo cidade procedural.');
+        this.realCityStatus = 'fallback';
+        this.pushHudSnapshot();
+        return;
+      }
+
+      // Mount real city & hide procedural city meshes (keeping sky, sun, lights, particles, GPS ribbon)
+      this.realCityManager = mgr;
+      this.realCityActive = true;
+      this.realCityStatus = 'real';
+      this.world.setProceduralCityVisible(false);
+      if (!this.scene.children.includes(mgr.builtScene.rootGroup)) {
+        this.scene.add(mgr.builtScene.rootGroup);
+      }
+
+      // Rebuild collision broadphase & camera ray-march colliders strictly from visible real buildings
+      const realColliders: BuildingCollider[] = mgr
+        .getCollisionSystem()
+        .validBuildings.map((b: { minX: number; maxX: number; minZ: number; maxZ: number }) => ({
+          minX: b.minX,
+          maxX: b.maxX,
+          minZ: b.minZ,
+          maxZ: b.maxZ,
+        }));
+      this.world.colliders = realColliders;
+      this.world.spatialGrid.rebuild(realColliders, []);
+
+      // Safely hide & pause procedural traffic/pedestrians in real city mode (no ghost collisions)
+      for (let i = 0; i < this.trafficAgents.length; i++) {
+        this.trafficAgents[i].mesh.visible = false;
+      }
+      for (let i = 0; i < this.pedestrians.length; i++) {
+        this.pedestrians[i].mesh.visible = false;
+      }
+
+      // Snap player & owned fleet onto real Vista Alegre connected road segment near depot
+      const spawn = mgr.getSpawnPos() ?? { x: 1.7, z: 3.0, yaw: 0, streetName: 'Vista Alegre' };
+      this.playerX = spawn.x;
+      this.playerZ = spawn.z;
+      this.playerYaw = spawn.yaw;
+      this.cameraOrbitYaw = spawn.yaw;
+      this.snapCameraNextFrame = true;
+
+      const vehIds = Object.keys(this.ownedVehicles) as VehicleTypeId[];
+      vehIds.forEach((id, idx) => {
+        const vState = this.ownedVehicles[id];
+        if (!vState) return;
+        if (id === this.activeVehicleId) {
+          vState.x = spawn.x;
+          vState.z = spawn.z;
+          vState.y = 0.06;
+          vState.yaw = spawn.yaw;
+        } else {
+          // Space spare vehicles neatly along the road heading behind depot
+          const backDist = 5.5 + idx * 4.8;
+          const rawX = spawn.x - Math.sin(spawn.yaw) * backDist;
+          const rawZ = spawn.z - Math.cos(spawn.yaw) * backDist;
+          const snapped = mgr.snapToNearestRoad(rawX, rawZ);
+          vState.x = snapped ? snapped.x : spawn.x;
+          vState.z = snapped ? snapped.z : spawn.z;
+          vState.y = 0.06;
+          vState.yaw = snapped ? snapped.yaw : spawn.yaw;
+        }
+      });
+      this.syncVehicleVisuals();
+
+      // Cache minimap data once so every HUD push is cheap
+      this.minimapCache = mgr.getMinimapData();
+      this.lastRouteKey = '';
+
+      // Refresh orders with real Dijkstra-verified Vista Alegre addresses
+      const hadStarterOrder =
+        this.company.totalDeliveriesCompleted === 0 &&
+        this.xp === 0 &&
+        Boolean(this.activeOrder);
+      this.refreshAvailableOrders();
+      if ((hadStarterOrder || !this.activeOrder) && this.availableOrders.length > 0 && this.company.totalDeliveriesCompleted === 0 && this.xp === 0) {
+        this.activeOrder = null;
+        this.deliveryPhase = null;
+        this.acceptOrder(this.availableOrders[0].id, true);
+      }
+
+      if (this.mode === 'TITLE_MENU') {
+        this.updateTitleShowcase(0);
+      }
+      this.updateActiveWaypoint();
+      this.pushHudSnapshot();
+    } catch (err) {
+      console.warn('[GameEngine] Falha ao carregar Vista Alegre OSM (fallback procedural mantido):', err);
+      this.realCityActive = false;
+      this.realCityStatus = 'fallback';
+      this.realCityManager = null;
+      this.pushHudSnapshot();
+    }
   }
 
   private async preloadBlenderAssets(): Promise<void> {
@@ -1531,10 +1749,11 @@ export class GameEngine {
     this.ownedSet = new Set<VehicleTypeId>(['moto_simples', 'picape_util', 'pickup_riacho', 'van_cafune']);
     this.ownedVehicles = this.createDefaultVehicles();
     this.company = this.createDefaultCompany();
-    this.playerX = DEPOT_SPAWN_X;
-    this.playerZ = DEPOT_SPAWN_Z;
-    this.playerYaw = DEPOT_SPAWN_YAW;
-    this.cameraOrbitYaw = DEPOT_SPAWN_YAW;
+    const spawn = this.getActiveDepotPos();
+    this.playerX = spawn.x;
+    this.playerZ = spawn.z;
+    this.playerYaw = spawn.yaw;
+    this.cameraOrbitYaw = spawn.yaw;
     this.snapCameraNextFrame = true;
     this.impactTiltAngle = 0;
     this.impactTiltVel = 0;
@@ -1628,7 +1847,7 @@ export class GameEngine {
 
       // Position parked vehicles cleanly at their saved world coordinates
       if (id !== this.activeVehicleId || !this.inVehicle) {
-        const gy = groundHeightAt(vState.x, vState.z);
+        const gy = this.surfaceY(vState.x, vState.z);
         vState.y = gy;
         inst.root.position.set(vState.x, gy, vState.z);
         inst.root.rotation.set(0, vState.yaw, 0);
@@ -2230,6 +2449,97 @@ export class GameEngine {
   // --- Orders & Missions ---
 
   private generateOrderPool(): DeliveryOrder[] {
+    const orders: DeliveryOrder[] = [];
+    const maxCap = this.getMaxCargoCapacity(this.activeVehicleId);
+    const missionLabels: Record<MissionType, string> = {
+      padrao: 'Entrega Residencial',
+      urgente: 'Entrega Urgente',
+      distante: 'Bairro Distante',
+      viela: 'Rua Estreita / Viela',
+      chuva: 'Entrega na Chuva',
+      multiplos: 'Múltiplos Botijões',
+      vip: 'Cliente VIP',
+      restaurante: 'Reabastecimento Comercial',
+      emergencia: 'Emergência Sem Gás',
+    };
+
+    if (this.realCityActive && this.realCityManager) {
+      const realCustomers: {
+        id: string;
+        clientName: string;
+        address: string;
+        district: DistrictId;
+        dropX: number;
+        dropZ: number;
+      }[] = this.realCityManager.getCustomerHouses?.() ?? [];
+
+      if (realCustomers.length >= 4) {
+        const pickedIndices = new Set<number>();
+        for (let i = 0; i < 6; i++) {
+          let idx = (i * 5 + Math.floor(Math.random() * realCustomers.length)) % realCustomers.length;
+          let tries = 0;
+          while (pickedIndices.has(idx) && tries++ < realCustomers.length) {
+            idx = (idx + 1) % realCustomers.length;
+          }
+          pickedIndices.add(idx);
+          const house = realCustomers[idx];
+          const route = this.realCityManager.findGpsRoutePointsWithLength(
+            this.playerX,
+            this.playerZ,
+            house.dropX,
+            house.dropZ,
+          );
+          const distMeters = Math.max(40, Math.round(route.lengthMeters || Math.hypot(house.dropX - this.playerX, house.dropZ - this.playerZ)));
+
+          const mType: MissionType =
+            i === 0 && this.company.totalDeliveriesCompleted === 0
+              ? 'padrao'
+              : i === 2
+                ? 'restaurante'
+                : i === 4
+                  ? 'urgente'
+                  : 'padrao';
+          let cylindersRequired = 1;
+          if (mType === 'restaurante') {
+            cylindersRequired = Math.min(Math.max(2, maxCap), 2 + Math.floor(Math.random() * 2));
+          }
+          const isUrgent = mType === 'urgente' || this.activeEvent === 'cliente_impaciente';
+          const rainBonus = this.weather === 'chuva' ? 1.35 : 1.0;
+          const lvMult = PROGRESSION_LEVELS[this.level - 1].rewardMultiplier;
+          const basePerCyl = mType === 'restaurante' ? 52 : 42;
+          const reward = Math.round((cylindersRequired * basePerCyl + Math.round(distMeters * 0.14)) * (isUrgent ? 1.35 : 1.0) * rainBonus * lvMult);
+          const timeLimitSec = Math.round(Math.max(70, (distMeters / 8.5 + 52) * (isUrgent ? 0.78 : 1.15)));
+          const paymentMethod: PaymentMethod = Math.random() > 0.42 ? 'dinheiro' : 'cartao';
+
+          orders.push({
+            id: `ord_va_${Date.now()}_${i}_${Math.floor(Math.random() * 999)}`,
+            clientName: house.clientName,
+            address: house.address,
+            district: house.district || 'centro',
+            districtName: 'Vista Alegre',
+            missionType: mType,
+            missionLabel: missionLabels[mType],
+            productLabel:
+              cylindersRequired === 1
+                ? '1x Botijão P13 (13kg)'
+                : `${cylindersRequired}x Botijões P13`,
+            cylindersRequired,
+            reward,
+            xpReward: Math.round(45 + cylindersRequired * 22 + distMeters * 0.08),
+            timeLimitSec,
+            timeRemainingSec: timeLimitSec,
+            paymentMethod,
+            targetX: house.dropX,
+            targetZ: house.dropZ,
+            distanceMeters: distMeters,
+            unlockLevel: 1,
+            isNarrowAlley: false,
+          });
+        }
+        return orders;
+      }
+    }
+
     const unlockedHouses = CUSTOMER_HOUSES.filter((h) => {
       const reqLv =
         h.district === 'jardim'
@@ -2243,12 +2553,19 @@ export class GameEngine {
     });
 
     const pool = unlockedHouses.length >= 4 ? unlockedHouses : CUSTOMER_HOUSES.slice(0, 6);
-    const orders: DeliveryOrder[] = [];
-    const maxCap = this.getMaxCargoCapacity(this.activeVehicleId);
 
     for (let i = 0; i < 6; i++) {
       const house = pool[(i * 3 + Math.floor(Math.random() * pool.length)) % pool.length];
-      const distMeters = Math.round(Math.hypot(house.dropX - this.playerX, house.dropZ - this.playerZ));
+      const navRoute = this.navGraph.findPathPointsWithLength(
+        this.playerX,
+        this.playerZ,
+        house.dropX,
+        house.dropZ,
+      );
+      const distMeters = Math.max(
+        25,
+        Math.round(navRoute.lengthMeters || Math.hypot(house.dropX - this.playerX, house.dropZ - this.playerZ)),
+      );
       const mType: MissionType =
         i === 0 && this.company.totalDeliveriesCompleted === 0
           ? 'padrao'
@@ -2276,18 +2593,6 @@ export class GameEngine {
       const timeLimitSec = Math.round(
         Math.max(65, (distMeters / 8.5 + 48) * (isUrgent ? 0.75 : 1.15)),
       );
-
-      const missionLabels: Record<MissionType, string> = {
-        padrao: 'Entrega Residencial',
-        urgente: 'Entrega Urgente',
-        distante: 'Bairro Distante',
-        viela: 'Rua Estreita / Viela',
-        chuva: 'Entrega na Chuva',
-        multiplos: 'Múltiplos Botijões',
-        vip: 'Cliente VIP',
-        restaurante: 'Reabastecimento Comercial',
-        emergencia: 'Emergência Sem Gás',
-      };
 
       const paymentMethod: PaymentMethod = Math.random() > 0.42 ? 'dinheiro' : 'cartao';
 
@@ -2381,6 +2686,8 @@ export class GameEngine {
         });
       }
     }
+    this.lastRouteKey = '';
+    this.updateActiveWaypoint();
     this.pushHudSnapshot();
   }
 
@@ -2581,7 +2888,7 @@ export class GameEngine {
       const resolved = this.resolveWorldCollisions(spawnX, spawnZ, prevState.yaw, 0, 1.35, true);
       vState.x = resolved.x;
       vState.z = resolved.z;
-      vState.y = groundHeightAt(resolved.x, resolved.z);
+      vState.y = this.surfaceY(resolved.x, resolved.z);
       vState.yaw = prevState.yaw;
     }
 
@@ -2978,7 +3285,7 @@ export class GameEngine {
     this.titleOrbitAngle += dt * 0.14;
     const vState = this.ownedVehicles[this.activeVehicleId];
     const vInst = this.ensureVehicleMesh(this.activeVehicleId);
-    const gy = groundHeightAt(vState.x, vState.z);
+    const gy = this.surfaceY(vState.x, vState.z);
     vInst.root.position.set(vState.x, gy, vState.z);
     vInst.root.rotation.set(0, vState.yaw, 0);
     vInst.chassisGroup.position.set(0, 0, 0);
@@ -2992,10 +3299,21 @@ export class GameEngine {
     // Pose rider seated on vehicle
     this.poseCharacterInVehicle(vInst, idleSteer, dt || 0.016);
 
-    // Scenic camera framing Depósito São Jorge & Rider on right half while keeping left side clean for Title Lockup
-    const sway = Math.sin(this.titleOrbitAngle) * 1.4;
-    this.camera.position.set(vState.x + 8.5, gy + 3.4, vState.z - 8.5 + sway);
-    this.camera.lookAt(vState.x - 4.2, gy + 1.6, vState.z + 0.5);
+    // Road-aligned showcase camera (clamped against buildings so never inside a wall)
+    const sway = Math.sin(this.titleOrbitAngle) * 0.28;
+    const camYaw = vState.yaw + Math.PI + 0.42 + sway;
+    _camDesired.set(
+      vState.x + Math.sin(camYaw) * 9.5,
+      gy + 3.8,
+      vState.z + Math.cos(camYaw) * 9.5,
+    );
+    this.clampCameraToWorld(vState.x, gy + 1.5, vState.z, _camDesired);
+    this.camera.position.copy(_camDesired);
+    this.camera.lookAt(
+      vState.x + Math.sin(vState.yaw) * 2.2,
+      gy + 1.35,
+      vState.z + Math.cos(vState.yaw) * 2.2,
+    );
 
     this.processPendingKitSwaps(6);
     this.updateKitDistanceLod(dt);
@@ -3030,7 +3348,7 @@ export class GameEngine {
     if (mpLocked) {
       this.speedMs = 0;
       const vInst = this.ensureVehicleMesh(this.activeVehicleId);
-      const gy = groundHeightAt(this.playerX, this.playerZ);
+      const gy = this.surfaceY(this.playerX, this.playerZ);
       vInst.root.position.set(this.playerX, gy, this.playerZ);
       vInst.root.rotation.set(0, this.playerYaw, 0);
       if (this.inVehicle) {
@@ -3267,17 +3585,68 @@ export class GameEngine {
     const vInst = this.ensureVehicleMesh(this.activeVehicleId);
 
     // Gather throttle, brake, steering from keyboard + virtual touch
-    const forwardInput =
+    let forwardInput =
       (this.heldKeys.has('KeyW') || this.heldKeys.has('ArrowUp') || this.touchThrottle ? 1 : 0) -
       (this.heldKeys.has('KeyS') || this.heldKeys.has('ArrowDown') || this.touchBrake ? 1 : 0);
 
-    const steerInput =
+    let steerInput =
       (this.heldKeys.has('KeyA') || this.heldKeys.has('ArrowLeft') ? 1 : 0) -
       (this.heldKeys.has('KeyD') || this.heldKeys.has('ArrowRight') ? 1 : 0) -
       this.touchJoyX;
 
-    const handbrake = this.heldKeys.has('Space') || this.touchHandbrake;
+    let handbrake = this.heldKeys.has('Space') || this.touchHandbrake;
     const boost = this.heldKeys.has('ShiftLeft') || this.heldKeys.has('ShiftRight');
+
+    // Preview-only QA autopilot (?autopilot=1, strictly disabled on *.web.app / *.firebaseapp.com)
+    const manualInput = forwardInput !== 0 || Math.abs(steerInput) > 0.05 || handbrake;
+    if (
+      this.autopilotActive &&
+      !manualInput &&
+      this.mode === 'PLAYING' &&
+      this.lastRoutePoints.length >= 2 &&
+      (this.activeOrder || this.customWaypoint)
+    ) {
+      const targetPt = this.lastRoutePoints[this.lastRoutePoints.length - 1];
+      const distGoal = Math.hypot(targetPt[0] - vState.x, targetPt[1] - vState.z);
+      if (distGoal <= 5.5) {
+        forwardInput = 0;
+        steerInput = 0;
+        handbrake = true;
+      } else {
+        // Find closest vertex along route polyline, then look ahead ~9.5m
+        let bestIdx = 0;
+        let bestD = Infinity;
+        for (let i = 0; i < this.lastRoutePoints.length; i++) {
+          const d = Math.hypot(this.lastRoutePoints[i][0] - vState.x, this.lastRoutePoints[i][1] - vState.z);
+          if (d < bestD) {
+            bestD = d;
+            bestIdx = i;
+          }
+        }
+        let lookPt = this.lastRoutePoints[Math.min(this.lastRoutePoints.length - 1, bestIdx + 1)];
+        let accum = 0;
+        for (let i = bestIdx; i < this.lastRoutePoints.length - 1; i++) {
+          const a = this.lastRoutePoints[i];
+          const b = this.lastRoutePoints[i + 1];
+          accum += Math.hypot(b[0] - a[0], b[1] - a[1]);
+          lookPt = b;
+          if (accum >= 9.5) break;
+        }
+        const desiredYaw = Math.atan2(lookPt[0] - vState.x, lookPt[1] - vState.z);
+        let diff = desiredYaw - vState.yaw;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+
+        steerInput = THREE.MathUtils.clamp(diff * 1.45, -1, 1);
+        const turnFactor = Math.abs(diff) > 0.75 ? 0.42 : Math.abs(diff) > 0.35 ? 0.72 : 1.0;
+        const targetSpeedMs = (26 / 3.6) * turnFactor * (distGoal < 14 ? 0.65 : 1.0);
+        if (this.speedMs < targetSpeedMs - 0.35) {
+          forwardInput = 1;
+        } else if (this.speedMs > targetSpeedMs + 0.8) {
+          forwardInput = -0.6;
+        }
+      }
+    }
 
     // Engine & Fuel multipliers
     const engineMult = 1 + (vState.engineLevel - 1) * 0.12;
@@ -3399,19 +3768,18 @@ export class GameEngine {
       const vn = vx * resolved.nx + vz * resolved.nz;
       const impactKmh = Math.abs(vn) * 3.6;
 
+      // Only damp/project when actually pushing INTO the wall (vn < 0).
+      // Pressing reverse (S) or moving away (vn >= 0) always escapes freely without losing speed!
       if (vn < 0) {
-        const restitution = impactKmh > 32 ? 0.26 : 0.12;
+        const restitution = impactKmh > 32 ? 0.18 : 0.06;
         const newVx = vx - (1 + restitution) * vn * resolved.nx;
         const newVz = vz - (1 + restitution) * vn * resolved.nz;
 
-        // Preserve 90% of tangential speed along wall while deflecting slightly off corners
-        const projectedForward = (newVx * fx + newVz * fz) * 0.9;
+        const projectedForward = (newVx * fx + newVz * fz) * 0.88;
         this.speedMs = projectedForward;
 
         const cross = fx * resolved.nz - fz * resolved.nx;
-        vState.yaw += cross * Math.min(0.16, Math.abs(vn) * 0.014);
-      } else {
-        this.speedMs *= 0.82;
+        vState.yaw += cross * Math.min(0.06, Math.abs(vn) * 0.008);
       }
 
       if (impactKmh > 18) {
@@ -3491,8 +3859,9 @@ export class GameEngine {
       }
     }
 
-    vState.x = THREE.MathUtils.clamp(resolved.x, -WORLD_HALF_SIZE + 12, WORLD_HALF_SIZE - 12);
-    vState.z = THREE.MathUtils.clamp(resolved.z, -WORLD_HALF_SIZE + 12, WORLD_HALF_SIZE - 12);
+    const boundHalf = this.realCityActive ? 540 : WORLD_HALF_SIZE - 12;
+    vState.x = THREE.MathUtils.clamp(resolved.x, -boundHalf, boundHalf);
+    vState.z = THREE.MathUtils.clamp(resolved.z, -boundHalf, boundHalf);
     if (this.isMultiplayerSession && this.remotePlayersRenderer) {
       const mpCol = this.remotePlayersRenderer.resolveCollisionWithLocalPlayer(
         vState.x,
@@ -3500,12 +3869,12 @@ export class GameEngine {
         Math.max(0.75, spec.width * 0.56),
       );
       if (mpCol.bumped) {
-        vState.x = THREE.MathUtils.clamp(mpCol.x, -WORLD_HALF_SIZE + 12, WORLD_HALF_SIZE - 12);
-        vState.z = THREE.MathUtils.clamp(mpCol.z, -WORLD_HALF_SIZE + 12, WORLD_HALF_SIZE - 12);
+        vState.x = THREE.MathUtils.clamp(mpCol.x, -boundHalf, boundHalf);
+        vState.z = THREE.MathUtils.clamp(mpCol.z, -boundHalf, boundHalf);
         this.speedMs *= 0.88;
       }
     }
-    vState.y = groundHeightAt(vState.x, vState.z);
+    vState.y = this.surfaceY(vState.x, vState.z);
 
     // Fuel consumption
     const distMoved = Math.hypot(vx * dt, vz * dt);
@@ -3518,7 +3887,7 @@ export class GameEngine {
     if (this.fineCooldown > 0) this.fineCooldown -= dt;
     const speedKmh = Math.abs(this.speedMs) * 3.6;
     if (speedKmh > 60 && this.fineCooldown <= 0) {
-      const nearRadar = WORLD_POIS.find(
+      const nearRadar = this.getActivePois().find(
         (p) =>
           p.type === 'speed_camera' &&
           Math.hypot(vState.x - p.x, vState.z - p.z) < p.radius,
@@ -3857,7 +4226,7 @@ export class GameEngine {
     }
 
     // Jump & gravity
-    const gy = groundHeightAt(this.playerX, this.playerZ);
+    const gy = this.surfaceY(this.playerX, this.playerZ);
     if (this.heldKeys.has('Space') && this.playerOnGround) {
       this.playerVy = 6.2;
       this.playerOnGround = false;
@@ -4043,6 +4412,23 @@ export class GameEngine {
       const sx = rx + fx * off;
       const sz = rz + fz * off;
 
+      if (this.realCityActive && this.realCityManager) {
+        // Exact polygon collision matching visible diagonal OSM building footprints (no invisible AABB corners!)
+        const polyRes = this.realCityManager
+          .getCollisionSystem()
+          .resolvePolygonDisplacement(sx, sz, radius);
+        if (polyRes.collided) {
+          hit = true;
+          rx += polyRes.x - sx;
+          rz += polyRes.z - sz;
+          accumNx += polyRes.nx;
+          accumNz += polyRes.nz;
+          hitX = polyRes.hitX;
+          hitZ = polyRes.hitZ;
+        }
+        continue;
+      }
+
       // O(1) Spatial Hash Grid broadphase query (Jolt Physics equiv.)
       this.world.spatialGrid.queryNear(sx, sz, radius + 1.5, this.nearAabbs, this.nearCircles);
 
@@ -4212,12 +4598,14 @@ export class GameEngine {
       }
     }
 
+    const activePois = this.getActivePois();
+
     // 2. Check Depot / Owned Branch Loading Bay
-    const nearDepot = WORLD_POIS.find(
+    const nearDepot = activePois.find(
       (p) => p.type === 'depot' && Math.hypot(this.playerX - p.x, this.playerZ - p.z) < p.radius + 4,
     );
     const nearOwnedBranch = this.company.branches.find(
-      (b) => b.owned && Math.hypot(this.playerX - b.x, this.playerZ - b.z) < 15,
+      (b) => b.owned && !this.realCityActive && Math.hypot(this.playerX - b.x, this.playerZ - b.z) < 15,
     );
 
     if (nearDepot || nearOwnedBranch) {
@@ -4239,7 +4627,7 @@ export class GameEngine {
     }
 
     // 3. Check Gas Station Refuel
-    const nearGas = WORLD_POIS.find(
+    const nearGas = activePois.find(
       (p) => p.type === 'gas_station' && Math.hypot(this.playerX - p.x, this.playerZ - p.z) < p.radius,
     );
     if (nearGas && vState.fuel < 98) {
@@ -4254,7 +4642,7 @@ export class GameEngine {
     }
 
     // 4. Check Mechanic Workshop Repair
-    const nearWorkshop = WORLD_POIS.find(
+    const nearWorkshop = activePois.find(
       (p) => p.type === 'workshop' && Math.hypot(this.playerX - p.x, this.playerZ - p.z) < p.radius + 2,
     );
     if (nearWorkshop && vState.health < 98) {
@@ -4269,7 +4657,7 @@ export class GameEngine {
     }
 
     // 5. Check Wholesale Plant (Atacadão do Gás)
-    const nearWholesale = WORLD_POIS.find(
+    const nearWholesale = activePois.find(
       (p) => p.type === 'wholesale' && Math.hypot(this.playerX - p.x, this.playerZ - p.z) < p.radius + 3,
     );
     if (nearWholesale && this.company.stockFull < this.company.maxStock) {
@@ -4460,11 +4848,13 @@ export class GameEngine {
       return;
     }
 
-    const house = CUSTOMER_HOUSES.find(
-      (h) =>
-        Math.abs(h.dropX - this.activeOrder!.targetX) < 2 &&
-        Math.abs(h.dropZ - this.activeOrder!.targetZ) < 2,
-    );
+    const house = this.realCityActive
+      ? undefined
+      : CUSTOMER_HOUSES.find(
+          (h) =>
+            Math.abs(h.dropX - this.activeOrder!.targetX) < 2 &&
+            Math.abs(h.dropZ - this.activeOrder!.targetZ) < 2,
+        );
     const gateHandle = house ? this.world.customerGates.get(house.id) : undefined;
     const gateX = gateHandle
       ? gateHandle.approachX
@@ -4476,7 +4866,7 @@ export class GameEngine {
       : house
         ? THREE.MathUtils.lerp(house.dropZ, house.houseZ, 0.45)
         : this.activeOrder.targetZ;
-    const gy = groundHeightAt(gateX, gateZ);
+    const gy = this.surfaceY(gateX, gateZ);
 
     if (this.deliveryPhase === 'UNLOADING_ANIM') {
       // Character carries P13 cylinder from vehicle to customer's front gate with full stride
@@ -5019,26 +5409,28 @@ export class GameEngine {
     const texelSize = (shadowHalfExtent * 2) / Math.max(512, this.lastShadowMapSize);
     const snapX = Math.round(this.playerX / texelSize) * texelSize;
     const snapZ = Math.round(this.playerZ / texelSize) * texelSize;
-    this.sunLight.position.set(snapX + sunX, Math.max(18, sunY), snapZ + 65);
+
+    // Night factor: 0 = bright morning/day (including 06:42!), 1 = full midnight
+    const nightFactor = THREE.MathUtils.clamp(1 - (sunY + 26) / 56, 0, 1);
+    const sunsetFactor = Math.exp(-Math.pow((sunY - 12) / 26, 2)) * (1 - nightFactor * 0.45);
+    // Keep sun elevated enough at early morning/dawn so ground and roads always read clearly
+    const effectiveSunY = THREE.MathUtils.lerp(Math.max(48, sunY), 28, nightFactor);
+    this.sunLight.position.set(snapX + sunX, effectiveSunY, snapZ + 65);
     this.sunLight.target.position.set(snapX, 0, snapZ);
 
-    // Night factor: 0 = full day, 1 = midnight
-    const nightFactor = THREE.MathUtils.clamp(1 - (sunY + 15) / 55, 0, 1);
-    const sunsetFactor = Math.exp(-Math.pow((sunY - 12) / 24, 2));
-
-    const daySky = this.weather === 'chuva' ? 0x64748b : this.weather === 'nublado' ? 0x94a3b8 : 0x7dd3fc;
-    const nightSky = 0x0b132b;
-    const sunsetSky = 0xf97316;
+    const daySky = this.weather === 'chuva' ? 0x7c8ea3 : this.weather === 'nublado' ? 0x9fb2c7 : 0x7dd3fc;
+    const nightSky = 0x162447;
+    const sunsetSky = 0xf59e42;
 
     const skyCol = new THREE.Color(daySky)
-      .lerp(new THREE.Color(sunsetSky), sunsetFactor * 0.55)
+      .lerp(new THREE.Color(sunsetSky), sunsetFactor * 0.42)
       .lerp(new THREE.Color(nightSky), nightFactor);
 
-    const targetSmog = getSmogFactorAt(this.playerX, this.playerZ);
+    const targetSmog = this.realCityActive ? 0 : getSmogFactorAt(this.playerX, this.playerZ);
     this.currentSmog = THREE.MathUtils.damp(this.currentSmog, targetSmog, 2.8, dt);
 
-    const baseFogDensity = this.weather === 'chuva' ? 0.0042 : 0.0021;
-    this.fog.density = baseFogDensity + this.currentSmog * 0.0034;
+    const baseFogDensity = this.weather === 'chuva' ? 0.0032 : 0.0014;
+    this.fog.density = baseFogDensity + this.currentSmog * 0.0028;
 
     // Atmospheric industrial diesel / sodium smog color blend
     const smogDay = new THREE.Color(0xb3a898);
@@ -5052,11 +5444,11 @@ export class GameEngine {
     this.currentNightFactor = nightFactor;
     this.renderElapsed += dt;
 
-    // Warm sun / amber golden-hour vs cool blue shadows lighting contrast
+    // Warm sun / amber golden-hour vs cool blue shadows lighting contrast (always bright & readable)
     if (this.cinematicMode) {
       this.sunLight.color
         .copy(_sunDayCol)
-        .lerp(_sunSunsetCol, sunsetFactor * 0.75)
+        .lerp(_sunSunsetCol, sunsetFactor * 0.52)
         .lerp(_sunNightCol, nightFactor);
       this.hemiLight.color
         .copy(_hemiDaySkyCol)
@@ -5065,28 +5457,30 @@ export class GameEngine {
         .copy(_hemiDayGroundCol)
         .lerp(_hemiNightGroundCol, nightFactor);
       this.sunLight.intensity = THREE.MathUtils.lerp(
-        this.weather === 'chuva' ? 1.0 : 2.15,
-        0.42,
+        this.weather === 'chuva' ? 1.35 : 2.15,
+        0.65,
         nightFactor,
       );
-      this.hemiLight.intensity = THREE.MathUtils.lerp(0.68, 0.36, nightFactor);
+      this.hemiLight.intensity = THREE.MathUtils.lerp(1.08, 0.58, nightFactor);
+      this.ambientLight.intensity = THREE.MathUtils.lerp(0.36, 0.26, nightFactor);
     } else {
       this.sunLight.color.setHex(0xfffbeb);
-      this.hemiLight.color.setHex(0xbae6fd);
-      this.hemiLight.groundColor.setHex(0x78553a);
+      this.hemiLight.color.setHex(0xcce8ff);
+      this.hemiLight.groundColor.setHex(0x7c8276);
       this.sunLight.intensity = THREE.MathUtils.lerp(
-        this.weather === 'chuva' ? 0.95 : 1.85,
-        0.32,
+        this.weather === 'chuva' ? 1.25 : 1.95,
+        0.58,
         nightFactor,
       );
-      this.hemiLight.intensity = THREE.MathUtils.lerp(0.75, 0.35, nightFactor);
+      this.hemiLight.intensity = THREE.MathUtils.lerp(1.12, 0.56, nightFactor);
+      this.ambientLight.intensity = THREE.MathUtils.lerp(0.38, 0.26, nightFactor);
     }
 
     // Update sky dome & GLSL mirror-reflective river
-    _sunDir.set(sunX, Math.max(8, sunY), 65).normalize();
+    _sunDir.set(sunX, Math.max(24, sunY), 65).normalize();
     _skyZenithCol
-      .setHex(this.weather === 'chuva' ? 0x3b495e : this.weather === 'nublado' ? 0x5d728a : 0x1b4d89)
-      .lerp(new THREE.Color(0x091326), nightFactor);
+      .setHex(this.weather === 'chuva' ? 0x4b5d73 : this.weather === 'nublado' ? 0x6c8299 : 0x1b4d89)
+      .lerp(new THREE.Color(0x132240), nightFactor);
     _skyHorizonCol.copy(skyCol).lerp(targetSmogCol, this.currentSmog * 0.45);
     this.world.updateCinematicEnvironment(
       this.camera.position,
@@ -5118,13 +5512,13 @@ export class GameEngine {
       }
     }
 
-    // 11. Adaptive HDR tone mapping exposure (crisp daytime sky, legible night streets)
+    // 11. Adaptive HDR tone mapping exposure (bright crisp morning/day, legible night streets)
     if (this.cinematicMode) {
       const targetExposure = THREE.MathUtils.lerp(
-        this.weather === 'chuva' ? 1.0 : 1.03,
-        1.24,
+        this.weather === 'chuva' ? 1.12 : 1.14,
+        1.28,
         nightFactor,
-      ) + sunsetFactor * 0.08;
+      ) + sunsetFactor * 0.06;
       this.renderer.toneMappingExposure = THREE.MathUtils.lerp(
         this.renderer.toneMappingExposure,
         targetExposure,
@@ -5187,7 +5581,7 @@ export class GameEngine {
   }
 
   private updateTraffic(dt: number): void {
-    if (this.trafficEdges.length === 0) return;
+    if (this.realCityActive || this.trafficEdges.length === 0) return;
     const rushMult = this.activeEvent === 'transito_intenso' ? 0.72 : 1.0;
     const blinkOn = Math.sin(performance.now() * 0.018) > 0;
 
@@ -5431,7 +5825,7 @@ export class GameEngine {
   }
 
   private updatePedestrians(dt: number): void {
-    if (this.pedestrians.length === 0) return;
+    if (this.realCityActive || this.pedestrians.length === 0) return;
 
     const roadMap = new Map<string, (typeof ROAD_SEGMENTS)[0]>();
     ROAD_SEGMENTS.forEach((s) => roadMap.set(s.id, s));
@@ -5820,32 +6214,52 @@ export class GameEngine {
         if (this.deliveryPhase === 'TO_DEPOT') {
           this.deliveryPhase = 'TO_CUSTOMER';
         }
+        const route = this.computeRoute(
+          this.playerX,
+          this.playerZ,
+          this.activeOrder.targetX,
+          this.activeOrder.targetZ,
+        );
         this.world.updateGpsRoute(
           this.playerX,
           this.playerZ,
           this.activeOrder.targetX,
           this.activeOrder.targetZ,
           true,
+          route.points,
+          this.realCityActive,
         );
       } else {
         if (this.deliveryPhase === 'TO_CUSTOMER') {
           this.deliveryPhase = 'TO_DEPOT';
         }
-        // Guide to nearest owned depot (Matriz or owned branch)
-        let bestX = -120;
-        let bestZ = 91;
+        // Guide to nearest owned depot (Real Vista Alegre depot, or Matriz / owned branch)
+        const baseDepot = this.getActiveDepotMarkerPos();
+        let bestX = baseDepot.x;
+        let bestZ = baseDepot.z;
         let bestD = Math.hypot(this.playerX - bestX, this.playerZ - bestZ);
-        this.company.branches.forEach((b) => {
-          if (b.owned) {
-            const d = Math.hypot(this.playerX - b.x, this.playerZ - b.z);
-            if (d < bestD) {
-              bestD = d;
-              bestX = b.x;
-              bestZ = b.z;
+        if (!this.realCityActive) {
+          this.company.branches.forEach((b) => {
+            if (b.owned) {
+              const d = Math.hypot(this.playerX - b.x, this.playerZ - b.z);
+              if (d < bestD) {
+                bestD = d;
+                bestX = b.x;
+                bestZ = b.z;
+              }
             }
-          }
-        });
-        this.world.updateGpsRoute(this.playerX, this.playerZ, bestX, bestZ, true);
+          });
+        }
+        const route = this.computeRoute(this.playerX, this.playerZ, bestX, bestZ);
+        this.world.updateGpsRoute(
+          this.playerX,
+          this.playerZ,
+          bestX,
+          bestZ,
+          true,
+          route.points,
+          this.realCityActive,
+        );
       }
     } else if (this.customWaypoint) {
       const d = Math.hypot(
@@ -5854,17 +6268,29 @@ export class GameEngine {
       );
       if (d < 8) {
         this.customWaypoint = null;
+        this.lastRouteKey = '';
+        this.lastRoutePoints = [];
         this.world.updateGpsRoute(0, 0, 0, 0, false);
       } else {
+        const route = this.computeRoute(
+          this.playerX,
+          this.playerZ,
+          this.customWaypoint.x,
+          this.customWaypoint.z,
+        );
         this.world.updateGpsRoute(
           this.playerX,
           this.playerZ,
           this.customWaypoint.x,
           this.customWaypoint.z,
           true,
+          route.points,
+          this.realCityActive,
         );
       }
     } else {
+      this.lastRouteKey = '';
+      this.lastRoutePoints = [];
       this.world.updateGpsRoute(0, 0, 0, 0, false);
     }
   }
@@ -5897,7 +6323,7 @@ export class GameEngine {
         }
       }
     }
-    const groundAtCam = groundHeightAt(desired.x, desired.z);
+    const groundAtCam = this.surfaceY(desired.x, desired.z);
     if (desired.y < groundAtCam + 0.75) {
       desired.y = groundAtCam + 0.75;
     }
@@ -5915,7 +6341,7 @@ export class GameEngine {
       }
     }
 
-    const py = groundHeightAt(this.playerX, this.playerZ);
+    const py = this.surfaceY(this.playerX, this.playerZ);
     const spec = VEHICLE_SPECS[this.activeVehicleId];
     const baseHeight = this.inVehicle ? spec.height : 1.5;
 
@@ -6214,13 +6640,18 @@ export class GameEngine {
 
     let deliveryDistanceMeters = 0;
     if (this.activeOrder) {
+      const depotMarker = this.getActiveDepotMarkerPos();
       const tx =
-        this.deliveryPhase === 'TO_DEPOT' ? -120 : this.activeOrder.targetX;
+        this.deliveryPhase === 'TO_DEPOT' ? depotMarker.x : this.activeOrder.targetX;
       const tz =
-        this.deliveryPhase === 'TO_DEPOT' ? 91 : this.activeOrder.targetZ;
-      deliveryDistanceMeters = Math.round(
-        Math.hypot(this.playerX - tx, this.playerZ - tz),
-      );
+        this.deliveryPhase === 'TO_DEPOT' ? depotMarker.z : this.activeOrder.targetZ;
+      if (this.lastRoutePoints.length >= 2 && this.lastRouteLengthMeters > 0) {
+        deliveryDistanceMeters = Math.round(this.lastRouteLengthMeters);
+      } else {
+        deliveryDistanceMeters = Math.round(
+          Math.hypot(this.playerX - tx, this.playerZ - tz),
+        );
+      }
     }
 
     const eventLabels: Record<RandomEventType, string> = {
@@ -6245,8 +6676,18 @@ export class GameEngine {
       levelTitle: lvInfo.title,
       nextLevelXp: nextLv ? nextLv.minXp : null,
       currentDistrict: district,
-      currentDistrictName: DISTRICT_NAMES[district],
-      currentStreetName: getStreetNameAt(this.playerX, this.playerZ),
+      currentDistrictName: this.realCityActive ? 'Vista Alegre' : DISTRICT_NAMES[district],
+      currentStreetName: this.getActiveStreetName(this.playerX, this.playerZ),
+      realCityActive: this.realCityActive,
+      realCityStatus: this.realCityStatus,
+      autopilotActive: this.autopilotActive,
+      routeWaypoints:
+        this.lastRoutePoints.length >= 2
+          ? this.lastRoutePoints.map(([x, z]) => ({ x, z }))
+          : undefined,
+      mapRoads: this.realCityActive && this.minimapCache ? this.minimapCache.roads : undefined,
+      mapDepotPos: this.getActiveDepotMarkerPos(),
+      mapPois: this.realCityActive && this.minimapCache ? this.minimapCache.pois : undefined,
       inVehicle: this.inVehicle,
       activeVehicleId: this.activeVehicleId,
       activeVehicleName: spec.name,
@@ -6301,9 +6742,11 @@ export class GameEngine {
           };
         }),
       playerPos: { x: this.playerX, z: this.playerZ, yaw: this.playerYaw },
-      trafficDots: this.trafficAgents
-        .filter((ag) => Math.hypot(ag.x - this.playerX, ag.z - this.playerZ) < 190)
-        .map((ag) => ({ x: Math.round(ag.x), z: Math.round(ag.z) })),
+      trafficDots: this.realCityActive
+        ? []
+        : this.trafficAgents
+            .filter((ag) => Math.hypot(ag.x - this.playerX, ag.z - this.playerZ) < 190)
+            .map((ag) => ({ x: Math.round(ag.x), z: Math.round(ag.z) })),
       lastDeliverySummary: this.lastDeliverySummary,
       leaderboard: {
         ...this.leaderboard,
@@ -6667,6 +7110,10 @@ export class GameEngine {
     this.disposed = true;
     cancelAnimationFrame(this.frameId);
     window.clearTimeout(this.frameId);
+    if (this.realCityLoadTimer !== null) {
+      window.clearTimeout(this.realCityLoadTimer);
+      this.realCityLoadTimer = null;
+    }
 
     this.mpUnsub?.();
     this.mpUnsub = null;

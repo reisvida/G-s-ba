@@ -657,6 +657,21 @@ export interface HudSnapshot {
   currentDistrict: DistrictId;
   currentDistrictName: string;
   currentStreetName: string;
+  realCityActive?: boolean;
+  realCityStatus?: 'loading' | 'real' | 'fallback';
+  autopilotActive?: boolean;
+  routeWaypoints?: { x: number; z: number }[];
+  mapRoads?: {
+    x1: number;
+    z1: number;
+    x2: number;
+    z2: number;
+    width: number;
+    isBridge?: boolean;
+    surface?: string;
+  }[];
+  mapDepotPos?: { x: number; z: number } | null;
+  mapPois?: { type: string; x: number; z: number }[];
   inVehicle: boolean;
   activeVehicleId: VehicleTypeId;
   activeVehicleName: string;

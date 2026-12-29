@@ -118,7 +118,7 @@ export class CityNavigationGraph {
     ]);
 
     let iterations = 0;
-    while (open.size > 0 && iterations++ < 120) {
+    while (open.size > 0 && iterations++ < 4000) {
       let current = '';
       let lowestF = Infinity;
       open.forEach((id) => {
@@ -157,6 +157,58 @@ export class CityNavigationGraph {
       }
     }
     return [];
+  }
+
+  /**
+   * Returns a street-following polyline and total route length in meters using A*.
+   */
+  public findPathPointsWithLength(
+    fromX: number,
+    fromZ: number,
+    toX: number,
+    toZ: number,
+  ): { points: [number, number][]; lengthMeters: number; found: boolean } {
+    const startId = this.getNearestNodeId(fromX, fromZ);
+    const goalId = this.getNearestNodeId(toX, toZ);
+    if (!startId || !goalId) {
+      return {
+        points: [
+          [fromX, fromZ],
+          [toX, toZ],
+        ],
+        lengthMeters: Math.hypot(toX - fromX, toZ - fromZ),
+        found: false,
+      };
+    }
+
+    const nodePath = this.findPath(startId, goalId);
+    if (nodePath.length === 0) {
+      const startNode = this.nodes.get(startId);
+      const goalNode = this.nodes.get(goalId);
+      const fallbackPts: [number, number][] = [[fromX, fromZ]];
+      if (startNode) fallbackPts.push([startNode.x, startNode.z]);
+      if (goalNode) fallbackPts.push([goalNode.x, goalNode.z]);
+      fallbackPts.push([toX, toZ]);
+      return {
+        points: fallbackPts,
+        lengthMeters: Math.hypot(toX - fromX, toZ - fromZ),
+        found: false,
+      };
+    }
+
+    const points: [number, number][] = [[fromX, fromZ]];
+    for (let i = 0; i < nodePath.length; i++) {
+      const n = this.nodes.get(nodePath[i]);
+      if (n) points.push([n.x, n.z]);
+    }
+    points.push([toX, toZ]);
+
+    let lengthMeters = 0;
+    for (let i = 0; i < points.length - 1; i++) {
+      lengthMeters += Math.hypot(points[i + 1][0] - points[i][0], points[i + 1][1] - points[i][1]);
+    }
+
+    return { points, lengthMeters, found: true };
   }
 
   /**

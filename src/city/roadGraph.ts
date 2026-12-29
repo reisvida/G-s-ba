@@ -312,30 +312,165 @@ export class RealRoadGraph {
     return [];
   }
 
+  private nodeKey(x: number, z: number): string {
+    return `${Math.round(x * 2) / 2},${Math.round(z * 2) / 2}`;
+  }
+
   /**
-   * Returns smooth coordinate waypoints for the GPS navigation route
-   * starting at (startX, startZ) and ending at (goalX, goalZ).
+   * Projects (x, z) onto the nearest drivable road segment (no footways/steps/paths).
+   */
+  public projectToNearestSegment(
+    x: number,
+    z: number,
+    mainComponentOnly = true,
+  ): {
+    seg: RealRoadSegment;
+    px: number;
+    pz: number;
+    t: number;
+    dist: number;
+    startNodeId: string;
+    endNodeId: string;
+  } | null {
+    const pool = mainComponentOnly && this.mainSegments.length > 0 ? this.mainSegments : this.segments;
+    if (pool.length === 0) return null;
+
+    let best: {
+      seg: RealRoadSegment;
+      px: number;
+      pz: number;
+      t: number;
+      dist: number;
+      startNodeId: string;
+      endNodeId: string;
+    } | null = null;
+
+    for (let i = 0; i < pool.length; i++) {
+      const s = pool[i];
+      if (s.type === 'footway' || s.type === 'steps' || s.type === 'path') continue;
+      const dx = s.x2 - s.x1;
+      const dz = s.z2 - s.z1;
+      const lenSq = dx * dx + dz * dz;
+      if (lenSq < 0.01) continue;
+      const t = Math.max(0, Math.min(1, ((x - s.x1) * dx + (z - s.z1) * dz) / lenSq));
+      const px = s.x1 + dx * t;
+      const pz = s.z1 + dz * t;
+      const dist = Math.hypot(x - px, z - pz);
+      if (!best || dist < best.dist) {
+        best = {
+          seg: s,
+          px,
+          pz,
+          t,
+          dist,
+          startNodeId: this.nodeKey(s.x1, s.z1),
+          endNodeId: this.nodeKey(s.x2, s.z2),
+        };
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Returns road-centerline coordinate waypoints for the GPS navigation route.
    */
   public findPathPoints(startX: number, startZ: number, goalX: number, goalZ: number): [number, number][] {
-    const startNode = this.getNearestNode(startX, startZ, true);
-    const goalNode = this.getNearestNode(goalX, goalZ, true);
+    return this.findPathPointsWithLength(startX, startZ, goalX, goalZ).points;
+  }
 
-    if (!startNode || !goalNode) {
-      return [[startX, startZ], [goalX, goalZ]];
+  /**
+   * Finds a road spawn near (preferX, preferZ) on the largest connected component
+   * facing a direction with >= 15m completely unobstructed ahead (flipping 180° or
+   * moving to a nearby main segment if blocked by a dead-end or building).
+   */
+  public findClearRoadSpawn(
+    preferX: number,
+    preferZ: number,
+    isBlocked: (x: number, z: number, radius: number) => boolean,
+  ): { x: number; z: number; yaw: number; streetName: string; width: number } {
+    const candidates = this.mainSegments
+      .filter((s) => s.type !== 'footway' && s.type !== 'steps' && s.type !== 'path' && s.length >= 12)
+      .map((s) => {
+        const dx = s.x2 - s.x1;
+        const dz = s.z2 - s.z1;
+        const lenSq = dx * dx + dz * dz;
+        const t = Math.max(0.15, Math.min(0.85, ((preferX - s.x1) * dx + (preferZ - s.z1) * dz) / Math.max(0.01, lenSq)));
+        const px = s.x1 + dx * t;
+        const pz = s.z1 + dz * t;
+        const dist = Math.hypot(px - preferX, pz - preferZ);
+        // Slightly prefer wider/named roads when nearby
+        const score = dist - (s.width >= 9 ? 14 : 0) - (s.name ? 6 : 0) - (s.length >= 22 ? 8 : 0);
+        return { s, px, pz, dist, score, baseYaw: Math.atan2(dx, dz) };
+      })
+      .sort((a, b) => a.score - b.score);
+
+    const isClearAhead = (ox: number, oz: number, yaw: number, minDist = 15): boolean => {
+      const fx = Math.sin(yaw);
+      const fz = Math.cos(yaw);
+      for (let d = 0; d <= Math.max(minDist, 18); d += 2.0) {
+        if (isBlocked(ox + fx * d, oz + fz * d, d === 0 ? 1.8 : 1.5)) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const hasClearExitGraph = (x: number, z: number, seg: RealRoadSegment, yaw: number): boolean => {
+      const n1 = this.nodesMap.get(this.nodeKey(seg.x1, seg.z1));
+      const n2 = this.nodesMap.get(this.nodeKey(seg.x2, seg.z2));
+      const fx = Math.sin(yaw);
+      const fz = Math.cos(yaw);
+      const aheadNode = n2 && (n2.x - x) * fx + (n2.z - z) * fz > 0 ? n2 : n1;
+      return Boolean(aheadNode && aheadNode.edges.length >= 2);
+    };
+
+    // Pass 1: Require both >=15m geometric clearance AND outgoing intersection degree >= 2
+    for (let i = 0; i < Math.min(candidates.length, 60); i++) {
+      const c = candidates[i];
+      if (isBlocked(c.px, c.pz, 1.8)) continue;
+      for (const yaw of [c.baseYaw, c.baseYaw + Math.PI]) {
+        if (isClearAhead(c.px, c.pz, yaw, 15) && hasClearExitGraph(c.px, c.pz, c.s, yaw)) {
+          const streetName = c.s.name || this.getStreetNameAt(c.px, c.pz) || 'Vista Alegre';
+          return {
+            x: Number(c.px.toFixed(2)),
+            z: Number(c.pz.toFixed(2)),
+            yaw,
+            streetName,
+            width: c.s.width,
+          };
+        }
+      }
     }
 
-    const nodePath = this.findPath(startNode.id, goalNode.id);
-    if (nodePath.length === 0) {
-      return [[startX, startZ], [startNode.x, startNode.z], [goalNode.x, goalNode.z], [goalX, goalZ]];
+    // Pass 2: Any >=15m geometrically unobstructed direction
+    for (let i = 0; i < Math.min(candidates.length, 80); i++) {
+      const c = candidates[i];
+      for (const yaw of [c.baseYaw, c.baseYaw + Math.PI]) {
+        if (isClearAhead(c.px, c.pz, yaw, 15)) {
+          const streetName = c.s.name || this.getStreetNameAt(c.px, c.pz) || 'Vista Alegre';
+          return {
+            x: Number(c.px.toFixed(2)),
+            z: Number(c.pz.toFixed(2)),
+            yaw,
+            streetName,
+            width: c.s.width,
+          };
+        }
+      }
     }
 
-    const points: [number, number][] = [[startX, startZ]];
-    for (const id of nodePath) {
-      const n = this.nodesMap.get(id);
-      if (n) points.push([n.x, n.z]);
+    // Fallback: snapped nearest road
+    const fallback = this.snapToNearestRoad(preferX, preferZ, true);
+    if (fallback) {
+      return {
+        x: fallback.x,
+        z: fallback.z,
+        yaw: fallback.yaw,
+        streetName: fallback.streetName,
+        width: fallback.width,
+      };
     }
-    points.push([goalX, goalZ]);
-    return points;
+    return { x: preferX, z: preferZ, yaw: 0, streetName: 'Vista Alegre', width: 7.5 };
   }
 
   /**
@@ -362,5 +497,136 @@ export class RealRoadGraph {
       }
     }
     return bestName;
+  }
+
+  /**
+   * Projects (x, z) onto the nearest road segment (preferring the largest connected component)
+   * and returns the road-aligned position, yaw, street name, and distance.
+   */
+  public snapToNearestRoad(
+    x: number,
+    z: number,
+    mainComponentOnly = true,
+  ): { x: number; z: number; yaw: number; streetName: string; dist: number; width: number } | null {
+    const proj = this.projectToNearestSegment(x, z, mainComponentOnly);
+    if (!proj) return null;
+    const dx = proj.seg.x2 - proj.seg.x1;
+    const dz = proj.seg.z2 - proj.seg.z1;
+    const streetName = proj.seg.name || this.getStreetNameAt(proj.px, proj.pz) || 'Vista Alegre';
+    return {
+      x: Number(proj.px.toFixed(2)),
+      z: Number(proj.pz.toFixed(2)),
+      yaw: Math.atan2(dx, dz),
+      streetName,
+      dist: proj.dist,
+      width: proj.seg.width,
+    };
+  }
+
+  /**
+   * Computes strictly road-following waypoints AND total path length in meters
+   * by projecting BOTH start and goal onto their nearest drivable road segments
+   * and evaluating Dijkstra across all 4 endpoint pairs (A→C, A→D, B→C, B→D).
+   */
+  public findPathPointsWithLength(
+    startX: number,
+    startZ: number,
+    goalX: number,
+    goalZ: number,
+  ): { points: [number, number][]; lengthMeters: number; found: boolean } {
+    const startProj = this.projectToNearestSegment(startX, startZ, true);
+    const goalProj = this.projectToNearestSegment(goalX, goalZ, true);
+    if (!startProj || !goalProj) {
+      return {
+        points: [
+          [startX, startZ],
+          [goalX, goalZ],
+        ],
+        lengthMeters: Math.hypot(goalX - startX, goalZ - startZ),
+        found: false,
+      };
+    }
+
+    // Same segment shortcut: stay cleanly on that centerline
+    if (startProj.seg.id === goalProj.seg.id) {
+      const len = Math.hypot(goalProj.px - startProj.px, goalProj.pz - startProj.pz);
+      return {
+        points: [
+          [startProj.px, startProj.pz],
+          [goalProj.px, goalProj.pz],
+        ],
+        lengthMeters: len,
+        found: true,
+      };
+    }
+
+    const startEnds = [startProj.startNodeId, startProj.endNodeId];
+    const goalEnds = [goalProj.startNodeId, goalProj.endNodeId];
+
+    let bestCost = Infinity;
+    let bestNodeIds: string[] = [];
+
+    for (const sId of startEnds) {
+      const sNode = this.nodesMap.get(sId);
+      if (!sNode) continue;
+      const startTail = Math.hypot(sNode.x - startProj.px, sNode.z - startProj.pz);
+
+      for (const gId of goalEnds) {
+        const gNode = this.nodesMap.get(gId);
+        if (!gNode) continue;
+        const goalTail = Math.hypot(goalProj.px - gNode.x, goalProj.pz - gNode.z);
+
+        const nodeIds = this.findPath(sId, gId);
+        if (nodeIds.length === 0) continue;
+
+        let midLen = 0;
+        for (let i = 0; i < nodeIds.length - 1; i++) {
+          const a = this.nodesMap.get(nodeIds[i]);
+          const b = this.nodesMap.get(nodeIds[i + 1]);
+          if (a && b) midLen += Math.hypot(b.x - a.x, b.z - a.z);
+        }
+
+        const total = startTail + midLen + goalTail;
+        if (total < bestCost) {
+          bestCost = total;
+          bestNodeIds = nodeIds;
+        }
+      }
+    }
+
+    if (bestNodeIds.length === 0) {
+      return {
+        points: [
+          [startProj.px, startProj.pz],
+          [goalProj.px, goalProj.pz],
+        ],
+        lengthMeters: Math.hypot(goalProj.px - startProj.px, goalProj.pz - startProj.pz),
+        found: false,
+      };
+    }
+
+    const rawPoints: [number, number][] = [[startProj.px, startProj.pz]];
+    for (const id of bestNodeIds) {
+      const n = this.nodesMap.get(id);
+      if (n) rawPoints.push([n.x, n.z]);
+    }
+    rawPoints.push([goalProj.px, goalProj.pz]);
+
+    // Dedupe consecutive near-identical points (< 0.5m)
+    const points: [number, number][] = [rawPoints[0]];
+    for (let i = 1; i < rawPoints.length; i++) {
+      const prev = points[points.length - 1];
+      const cur = rawPoints[i];
+      if (Math.hypot(cur[0] - prev[0], cur[1] - prev[1]) >= 0.5 || i === rawPoints.length - 1) {
+        points.push(cur);
+      }
+    }
+
+    let lengthMeters = 0;
+    for (let i = 0; i < points.length - 1; i++) {
+      lengthMeters += Math.hypot(points[i + 1][0] - points[i][0], points[i + 1][1] - points[i][1]);
+    }
+
+    return { points, lengthMeters, found: true };
   }
 }

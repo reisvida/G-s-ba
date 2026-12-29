@@ -65,7 +65,16 @@ export interface BuiltWorld {
   beaconGroup: THREE.Group;
   beaconRing: THREE.Mesh;
   gpsLine: THREE.Line;
-  updateGpsRoute: (fromX: number, fromZ: number, toX: number, toZ: number, active: boolean) => void;
+  updateGpsRoute: (
+    fromX: number,
+    fromZ: number,
+    toX: number,
+    toZ: number,
+    active: boolean,
+    routePoints?: [number, number][],
+    flatGround?: boolean,
+  ) => void;
+  setProceduralCityVisible: (visible: boolean) => void;
   updateWeatherVisuals: (
     isRaining: boolean,
     nightFactor: number,
@@ -179,8 +188,8 @@ export function buildOpenWorld(
   const cGrass = new THREE.Color(0x527a43);
   const cHill = new THREE.Color(0x7c6a43);
   const cDirt = new THREE.Color(0x8c6848);
-  const cUrban = new THREE.Color(0x787e84); // Warm urban concrete/paving ground inside city
-  const cInd = new THREE.Color(0x6d7175);   // Industrial compacted yard
+  const cUrban = new THREE.Color(0x90969e); // Readable warm urban concrete/paving ground inside city
+  const cInd = new THREE.Color(0x838991);   // Industrial compacted yard
   const tmpColor = new THREE.Color();
 
   for (let i = 0; i < posAttr.count; i++) {
@@ -222,6 +231,23 @@ export function buildOpenWorld(
   const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
   terrainMesh.receiveShadow = true;
   scene.add(terrainMesh);
+
+  // Flat ground plane used when Real OSM City (Vista Alegre) replaces procedural hills
+  const realGroundGeo = new THREE.PlaneGeometry(1800, 1800);
+  realGroundGeo.rotateX(-Math.PI / 2);
+  const realGroundMat = new THREE.MeshStandardMaterial({
+    color: 0x6f8f5c,
+    roughness: 0.95,
+    metalness: 0.0,
+  });
+  const realGroundMesh = new THREE.Mesh(realGroundGeo, realGroundMat);
+  realGroundMesh.position.y = -0.32;
+  realGroundMesh.receiveShadow = true;
+  realGroundMesh.visible = false;
+  scene.add(realGroundMesh);
+
+  // Snapshot children added before procedural city meshes so we can hide them cleanly when OSM loads
+  const preProceduralChildren = new Set<THREE.Object3D>(scene.children);
 
   // 2. Road Network & Sidewalks (upgraded with PBR normal + roughness maps & puddle mask)
   const asphaltMat = new THREE.MeshStandardMaterial({
@@ -2321,6 +2347,11 @@ export function buildOpenWorld(
     scene.add(crownLowerInst);
   }
 
+  // Snapshot procedural city meshes created before dynamic overlays/particles
+  const proceduralCityObjects: THREE.Object3D[] = scene.children.filter(
+    (obj) => !preProceduralChildren.has(obj),
+  );
+
   // 8. 3D Floating Delivery Waypoint Beacon & GPS Route Ribbon
   const beaconGroup = new THREE.Group();
   const beaconCone = new THREE.Mesh(
@@ -2348,30 +2379,68 @@ export function buildOpenWorld(
   beaconGroup.visible = false;
   scene.add(beaconGroup);
 
-  // GPS Route Ribbon (0.6m wide 3D path strip along terrain)
-  const gpsSegments = 32;
-  const gpsPositions = new Float32Array((gpsSegments + 1) * 2 * 3);
+  // GPS Route Ribbon (0.9m wide 3D street-following path strip along road graph nodes)
+  const MAX_GPS_SEGMENTS = 128;
+  const gpsPositions = new Float32Array((MAX_GPS_SEGMENTS + 1) * 2 * 3);
+  const gpsUvs = new Float32Array((MAX_GPS_SEGMENTS + 1) * 2 * 2);
   const gpsIndices: number[] = [];
-  for (let i = 0; i < gpsSegments; i++) {
+  for (let i = 0; i < MAX_GPS_SEGMENTS; i++) {
     const b = i * 2;
     gpsIndices.push(b, b + 1, b + 2, b + 1, b + 3, b + 2);
   }
   const gpsGeo = new THREE.BufferGeometry();
   gpsGeo.setAttribute('position', new THREE.BufferAttribute(gpsPositions, 3));
+  gpsGeo.setAttribute('uv', new THREE.BufferAttribute(gpsUvs, 2));
   gpsGeo.setIndex(gpsIndices);
+  gpsGeo.setDrawRange(0, 0);
+
+  // Procedural scrolling chevron arrow texture so route direction is unmistakable
+  const gpsArrowCanvas = document.createElement('canvas');
+  gpsArrowCanvas.width = 128;
+  gpsArrowCanvas.height = 128;
+  const gCtx = gpsArrowCanvas.getContext('2d');
+  if (gCtx) {
+    gCtx.clearRect(0, 0, 128, 128);
+    // Subtle translucent cyan lane backing
+    gCtx.fillStyle = 'rgba(14, 165, 233, 0.42)';
+    gCtx.fillRect(10, 0, 108, 128);
+    // Edge rail highlights
+    gCtx.fillStyle = 'rgba(125, 211, 252, 0.72)';
+    gCtx.fillRect(10, 0, 7, 128);
+    gCtx.fillRect(111, 0, 7, 128);
+    // Bold forward-pointing chevron arrow (v increases along route -> points toward -Y/top on UV)
+    gCtx.strokeStyle = '#ffffff';
+    gCtx.lineWidth = 14;
+    gCtx.lineCap = 'round';
+    gCtx.lineJoin = 'round';
+    gCtx.beginPath();
+    gCtx.moveTo(26, 86);
+    gCtx.lineTo(64, 34);
+    gCtx.lineTo(102, 86);
+    gCtx.stroke();
+  }
+  const gpsArrowTex = new THREE.CanvasTexture(gpsArrowCanvas);
+  gpsArrowTex.colorSpace = THREE.SRGBColorSpace;
+  gpsArrowTex.wrapS = THREE.ClampToEdgeWrapping;
+  gpsArrowTex.wrapT = THREE.RepeatWrapping;
 
   const gpsLine = new THREE.Mesh(
     gpsGeo,
     new THREE.MeshBasicMaterial({
-      color: 0x38bdf8,
+      map: gpsArrowTex,
+      color: 0xe0f2fe,
       transparent: true,
-      opacity: 0.72,
+      opacity: 0.94,
       side: THREE.DoubleSide,
       depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -4,
+      polygonOffsetUnits: -4,
     }),
   ) as unknown as THREE.Line;
   gpsLine.visible = false;
   gpsLine.frustumCulled = false;
+  gpsLine.renderOrder = 3;
   scene.add(gpsLine);
 
   const updateGpsRoute = (
@@ -2380,30 +2449,74 @@ export function buildOpenWorld(
     toX: number,
     toZ: number,
     active: boolean,
+    routePoints?: [number, number][],
+    flatGround = false,
   ) => {
     beaconGroup.visible = active;
     gpsLine.visible = active;
-    if (!active) return;
+    if (!active) {
+      gpsGeo.setDrawRange(0, 0);
+      return;
+    }
 
-    const ty = groundHeightAt(toX, toZ);
+    const ty = flatGround ? 0.1 : groundHeightAt(toX, toZ);
     beaconGroup.position.set(toX, ty, toZ);
 
-    const dx = toX - fromX;
-    const dz = toZ - fromZ;
-    const len = Math.hypot(dx, dz) || 1;
-    const nx = (-dz / len) * 0.32;
-    const nz = (dx / len) * 0.32;
+    const rawPts: [number, number][] =
+      routePoints && routePoints.length >= 2
+        ? routePoints
+        : [
+            [fromX, fromZ],
+            [toX, toZ],
+          ];
+
+    // Simplify/subsample polyline to fit MAX_GPS_SEGMENTS + 1 vertices cleanly
+    const sampled: [number, number][] = [];
+    if (rawPts.length <= MAX_GPS_SEGMENTS + 1) {
+      for (let i = 0; i < rawPts.length; i++) {
+        sampled.push(rawPts[i]);
+      }
+    } else {
+      for (let i = 0; i <= MAX_GPS_SEGMENTS; i++) {
+        const idx = Math.round((i / MAX_GPS_SEGMENTS) * (rawPts.length - 1));
+        sampled.push(rawPts[idx]);
+      }
+    }
+
+    const segCount = Math.max(0, Math.min(MAX_GPS_SEGMENTS, sampled.length - 1));
+    if (segCount === 0) {
+      gpsGeo.setDrawRange(0, 0);
+      return;
+    }
 
     const pos = gpsGeo.attributes.position as THREE.BufferAttribute;
-    for (let i = 0; i <= gpsSegments; i++) {
-      const t = i / gpsSegments;
-      const cx = THREE.MathUtils.lerp(fromX, toX, t);
-      const cz = THREE.MathUtils.lerp(fromZ, toZ, t);
-      const cy = groundHeightAt(cx, cz) + 0.16;
+    const uvAttr = gpsGeo.attributes.uv as THREE.BufferAttribute;
+    const halfWidth = flatGround ? 0.30 : 0.32;
+    let arcLen = 0;
+    for (let i = 0; i <= segCount; i++) {
+      const [cx, cz] = sampled[i];
+      if (i > 0) {
+        arcLen += Math.hypot(cx - sampled[i - 1][0], cz - sampled[i - 1][1]);
+      }
+      const prev = sampled[Math.max(0, i - 1)];
+      const next = sampled[Math.min(segCount, i + 1)];
+      let dx = next[0] - prev[0];
+      let dz = next[1] - prev[1];
+      const len = Math.hypot(dx, dz) || 1;
+      dx /= len;
+      dz /= len;
+      const nx = -dz * halfWidth;
+      const nz = dx * halfWidth;
+      const cy = (flatGround ? 0.06 : groundHeightAt(cx, cz)) + 0.24;
       pos.setXYZ(i * 2, cx - nx, cy, cz - nz);
       pos.setXYZ(i * 2 + 1, cx + nx, cy, cz + nz);
+      const vCoord = arcLen / 3.4;
+      uvAttr.setXY(i * 2, 0, vCoord);
+      uvAttr.setXY(i * 2 + 1, 1, vCoord);
     }
     pos.needsUpdate = true;
+    uvAttr.needsUpdate = true;
+    gpsGeo.setDrawRange(0, segCount * 6);
   };
 
   // 9. PARTÍCULAS GPU — Instanced Rain Streaks driven 100% on GPU vertex shader (zero CPU loop!)
@@ -2669,6 +2782,9 @@ export function buildOpenWorld(
     _smogFactor = 0,
   ) => {
     beaconTime += dt;
+    if (gpsLine.visible) {
+      gpsArrowTex.offset.y -= dt * 1.45;
+    }
     if (beaconGroup.visible) {
       beaconGroup.children[0].position.y = 4.3 + Math.sin(beaconTime * 4) * 0.35;
       beaconGroup.children[0].rotation.y = beaconTime * 2.2;
@@ -2784,6 +2900,47 @@ export function buildOpenWorld(
     }
   };
 
+  // Gather remaining static street props (excluding ParticleEngine/DynamicPropManager/rain/splashes)
+  const keepAlwaysVisible = new Set<THREE.Object3D>([
+    terrainMesh,
+    realGroundMesh,
+    skyDome.mesh,
+    beaconGroup,
+    gpsLine,
+    rainMesh,
+    splashInst,
+  ]);
+  const extraProc = [shrubInst, bollardInst, benchInst, lampConeInst, proceduralDistricts.group, cityRiver.group, trafficLights.group];
+  extraProc.forEach((obj) => {
+    if (obj && !proceduralCityObjects.includes(obj) && !keepAlwaysVisible.has(obj)) {
+      proceduralCityObjects.push(obj);
+    }
+  });
+  let proceduralCityVisible = true;
+
+  const setProceduralCityVisible = (visible: boolean) => {
+    proceduralCityVisible = visible;
+    terrainMesh.visible = visible;
+    realGroundMesh.visible = !visible;
+    for (let i = 0; i < proceduralCityObjects.length; i++) {
+      const obj = proceduralCityObjects[i];
+      if (!obj || keepAlwaysVisible.has(obj)) continue;
+      obj.visible = visible;
+    }
+    smogPlanes.forEach((sp) => {
+      sp.mesh.visible = visible;
+    });
+    if (!visible) {
+      lampConeInst.visible = false;
+      lightPoolMat.opacity = 0;
+      reflectionStreakMat.opacity = 0;
+    } else {
+      proceduralDistricts.group.visible = cinematicEnabled;
+      cityRiver.group.visible = cinematicEnabled;
+      trafficLights.group.visible = cinematicEnabled;
+    }
+  };
+
   // Build O(1) broadphase Spatial Hash Grid after all static buildings/poles/trees are registered
   const spatialGrid = new SpatialHashGrid(24);
   spatialGrid.rebuild(colliders, circleColliders);
@@ -2805,6 +2962,7 @@ export function buildOpenWorld(
     beaconRing,
     gpsLine,
     updateGpsRoute,
+    setProceduralCityVisible,
     updateWeatherVisuals,
     spawnBurstParticles,
     spawnExhaustPuff,
@@ -2826,10 +2984,10 @@ export function buildOpenWorld(
     },
     setCinematicMode: (enabled: boolean) => {
       cinematicEnabled = enabled;
-      proceduralDistricts.group.visible = enabled;
-      cityRiver.group.visible = enabled;
+      proceduralDistricts.group.visible = enabled && proceduralCityVisible;
+      cityRiver.group.visible = enabled && proceduralCityVisible;
       skyDome.mesh.visible = enabled;
-      trafficLights.group.visible = enabled;
+      trafficLights.group.visible = enabled && proceduralCityVisible;
 
       const ext = textures.externalPbr;
       asphaltMat.normalMap = ext.asfalto?.normalMap ?? textures.asphaltNormalMap;
